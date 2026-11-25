@@ -50,3 +50,9 @@ def test_image_reference_matches_prefix():
     # digest-only reference on the host (no repository path) still matches a host-only prefix
     assert m('eu.gcr.io@sha256:' + 'a' * 64, 'eu.gcr.io')
     assert not m('eu.gcr.io.attacker.example@sha256:' + 'a' * 64, 'eu.gcr.io')
+    # dot-segments must not let a reference escape the configured scope: 'team/../other' is
+    # normalised to 'other' by the http layer, so it must NOT match prefix 'team'
+    assert not m('reg.example/team/../other/image:1', 'reg.example/team')
+    assert not m('reg.example/team/./image:1', 'reg.example/team')
+    # a legitimate reference with the prefix as a real segment still matches
+    assert m('reg.example/team/image:1', 'reg.example/team')

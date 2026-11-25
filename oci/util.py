@@ -135,6 +135,14 @@ def image_reference_matches_prefix(image_reference: str, prefix: str) -> bool:
     if ref_netloc != prefix_netloc:
         return False
 
+    # reject dot-segments: a path like `team/../other` matches the prefix `team` segment-wise, but
+    # the http layer normalises the request URL to `other`, escaping the configured scope. Treat
+    # any `.`/`..` segment on either side as non-matching (fail closed).
+    if '.' in ref_segments or '..' in ref_segments:
+        return False
+    if '.' in prefix_segments or '..' in prefix_segments:
+        return False
+
     # host-only prefix (no path segments) matches any repository on the host
     return ref_segments[:len(prefix_segments)] == prefix_segments
 
