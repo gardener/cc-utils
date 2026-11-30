@@ -7,14 +7,20 @@ import contextlib
 import dataclasses
 import enum
 import functools
+import json
 import logging
 import os
+import re
+import shlex
 import tempfile
+import threading
+import time
 import urllib.parse
 
 import git
 import git.objects.util
 import git.remote
+import requests
 
 from ci.util import random_str
 
@@ -51,6 +57,9 @@ class GitCfg:
     user_email: if set user as user.email
     auth: if set, use for interactions w/ remote
     auth_type: type of auth
+
+    SSH host-keys are checked strictly. github.com keys are obtained from its HTTPS metadata API;
+    other hosts require trusted keys in the caller's SSH known-hosts configuration.
     '''
     repo_url: str | None = None
     user_name: str | None = None
@@ -59,20 +68,180 @@ class GitCfg:
     auth_type: AuthType = AuthType.PRESET
 
 
+def _ssh_host(repo_url: str) -> tuple[str, int | None]:
+    '''
+    parses the ssh-host (and port, if explicitly given) from the given repo-url, which may either
+    be of scp-like shorthand form (`git@host:org/repo`) or an explicit ssh-url
+    (`ssh://git@host[:port]/org/repo`). the scp-like form cannot carry a port, so port is None there.
+    '''
+    if '://' in repo_url:
+        parsed = urllib.parse.urlparse(repo_url)
+        host = parsed.hostname if parsed.scheme == 'ssh' else None
+        port = parsed.port if host else None
+    else:
+        # scp-like shorthand: [user@]host:path -- require a non-empty host and path
+        host, separator, path = repo_url.rsplit('@', 1)[-1].partition(':')
+        host = host if separator and path else None
+        port = None
+
+    if not host:
+        raise ValueError(f'not an SSH repository URL: {repo_url}')
+    return host, port
+
+
+_github_ssh_keys_lock = threading.Lock()
+# cached github.com ssh host-keys. the keys change rarely; caching avoids hitting `/meta` once per
+# git-operation (unauthenticated limit: 60 req/h per source-IP), which matters on shared-IP runners.
+_github_ssh_keys_cache: tuple[float, list[str]] | None = None
+_GITHUB_SSH_KEYS_TTL = 3600  # seconds
+
+# a single known-hosts key-entry: `<key-type> <base64-key>` (no host-prefix, no trailing comment),
+# which is the shape `/meta`'s `ssh_keys` entries have.
+_SSH_HOST_KEY_PATTERN = re.compile(
+    r'(?:ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)) [A-Za-z0-9+/]+={0,2}'
+)
+
+
+def _fetch_github_ssh_keys() -> list[str]:
+    '''
+    fetches and validates github.com's published SSH host-keys over certificate-verified HTTPS.
+    results are cached in-process for _GITHUB_SSH_KEYS_TTL seconds (see _github_ssh_keys_cache).
+    API failures are fatal: never fall back to scanning or accepting unverified keys.
+    '''
+    global _github_ssh_keys_cache
+
+    with _github_ssh_keys_lock:
+        if _github_ssh_keys_cache is not None:
+            expiry, cached_keys = _github_ssh_keys_cache
+            if time.monotonic() < expiry:
+                return cached_keys
+
+        with requests.get(
+            'https://api.github.com/meta',
+            headers={'Accept': 'application/vnd.github+json'},
+            timeout=(5, 30),
+            verify=True,
+            allow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise RuntimeError(f'unexpected GitHub metadata status: {response.status_code}')
+            metadata = response.json()
+
+        # validate the structure: `ssh_keys` must be a non-empty list of strings ...
+        keys = metadata.get('ssh_keys') if isinstance(metadata, dict) else None
+        if not isinstance(keys, list) or not keys or not all(
+            isinstance(key, str) for key in keys
+        ):
+            raise RuntimeError('GitHub metadata contains no valid SSH host-keys')
+
+        # ... and the content: every entry must look like a `<type> <base64>` host-key.
+        if not all(_SSH_HOST_KEY_PATTERN.fullmatch(key) for key in keys):
+            raise RuntimeError('GitHub metadata contains a malformed SSH host-key')
+
+        _github_ssh_keys_cache = (time.monotonic() + _GITHUB_SSH_KEYS_TTL, keys)
+        return keys
+
+
+def _github_com_known_hosts(port: int | None = None) -> tempfile._TemporaryFileWrapper:
+    '''
+    writes github.com's published SSH keys (see _fetch_github_ssh_keys) into a temporary file.
+    '''
+    keys = _fetch_github_ssh_keys()
+
+    # github serves the same host-keys under several names/ports, and a user's ~/.ssh/config may
+    # rewrite `github.com` to e.g. `ssh.github.com:443` (ssh-over-https). ssh looks up known-hosts
+    # by the *resolved* host (and port, as `[host]:port` when non-default), so emit an entry for
+    # every form the connection may use -- otherwise a rewritten config or a non-standard port
+    # would fail verification despite the identical key.
+    hostnames = ['github.com', 'ssh.github.com', '[ssh.github.com]:443']
+    if port is not None and port != 22:
+        hostnames.append(f'[github.com]:{port}')
+
+    known_hosts = tempfile.NamedTemporaryFile(mode='w', delete=False) # noqa; callers must unlink
+    try:
+        with known_hosts:
+            known_hosts.writelines(
+                f'{hostname} {key}\n' for hostname in hostnames for key in keys
+            )
+    except BaseException:
+        os.unlink(known_hosts.name)
+        raise
+    return known_hosts
+
+
+def _github_com_ssh_config(known_hosts_name: str) -> tempfile._TemporaryFileWrapper:
+    '''
+    writes an ssh-config that verifies github.com against the given known-hosts file, while leaving
+    all other hosts to the caller's existing ssh-/known-hosts configuration (which is still
+    honoured via the `Include`s -- relevant e.g. for submodules on other hosts).
+    '''
+    ssh_config = tempfile.NamedTemporaryFile(mode='w', delete=False) # noqa; callers must unlink
+    try:
+        with ssh_config:
+            ssh_config.write(
+                'Host github.com\n'
+                f'  UserKnownHostsFile {json.dumps(known_hosts_name)}\n'
+                '  GlobalKnownHostsFile /dev/null\n'
+                'Host *\n'
+                '  Include ~/.ssh/config\n'
+                '  Include /etc/ssh/ssh_config\n'
+            )
+    except BaseException:
+        os.unlink(ssh_config.name)
+        raise
+    return ssh_config
+
+
 def _ssh_auth_env(git_cfg: GitCfg):
     credentials = git_cfg.auth
     logger.debug(f'using github-credentials with {git_cfg.user_name=}')
 
     tmp_id = tempfile.NamedTemporaryFile(mode='w', delete=False) # noqa; callers must unlink
-    tmp_id.write(credentials)
-    tmp_id.flush()
+    try:
+        with tmp_id:
+            tmp_id.write(credentials)
+            tmp_id.flush()
+            os.chmod(tmp_id.name, 0o400)
 
-    os.chmod(tmp_id.name, 0o400)
-    suppress_hostcheck = '-o "StrictHostKeyChecking no"'
-    id_only = '-o "IdentitiesOnly yes"'
-    cmd_env = os.environ.copy()
-    cmd_env['GIT_SSH_COMMAND'] = f'ssh -v -i {tmp_id.name} {suppress_hostcheck} {id_only}'
+        host, port = _ssh_host(git_cfg.repo_url)
+        argv = ['ssh', '-i', tmp_id.name, '-o', 'StrictHostKeyChecking=yes',
+                '-o', 'IdentitiesOnly=yes']
+
+        # github.com's host-keys are pinned from its HTTPS metadata-API; all other hosts rely on
+        # the environment's existing (trusted) known-hosts configuration.
+        if host.lower() == 'github.com':
+            known_hosts = _github_com_known_hosts(port)
+            tmp_id.known_hosts_name = known_hosts.name
+            ssh_config = _github_com_ssh_config(known_hosts_name=known_hosts.name)
+            tmp_id.ssh_config_name = ssh_config.name
+            argv += ['-F', ssh_config.name]
+
+        cmd_env = os.environ.copy()
+        cmd_env['GIT_SSH_COMMAND'] = shlex.join(argv)
+    except BaseException:
+        _cleanup_ssh_auth_env(tmp_id)
+        raise
     return (cmd_env, tmp_id)
+
+
+def _cleanup_ssh_auth_env(tmp_id):
+    '''
+    removes the private-key, known-hosts, and SSH-config tempfiles created by _ssh_auth_env.
+    safe to call after partial setup or more than once.
+    '''
+    tmp_id.close()
+    for path in (
+        tmp_id.name,
+        getattr(tmp_id, 'known_hosts_name', None),
+        getattr(tmp_id, 'ssh_config_name', None),
+    ):
+        if path is None:
+            continue
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
 
 
 class GitHelper:
@@ -102,7 +271,6 @@ class GitHelper:
 
         auth_type = git_cfg.auth_type
         if auth_type is AuthType.SSH:
-            cmd_env, tmp_id = _ssh_auth_env(git_cfg=git_cfg)
             url = git_cfg.repo_url
         elif auth_type is AuthType.HTTP_TOKEN:
             url = _url_with_credentials(git_cfg)
@@ -116,15 +284,18 @@ class GitHelper:
             args += ['--branch', checkout_branch, '--single-branch']
         args += [url, target_directory]
 
-        repo = git.Git()
-        if auth_type is AuthType.SSH:
-            with repo.custom_environment(**cmd_env):
+        tmp_id = None
+        try:
+            repo = git.Git()
+            if auth_type is AuthType.SSH:
+                cmd_env, tmp_id = _ssh_auth_env(git_cfg=git_cfg)
+                with repo.custom_environment(**cmd_env):
+                    repo.clone(*args)
+            else:
                 repo.clone(*args)
-        else:
-            repo.clone(*args)
-
-        if auth_type is AuthType.SSH:
-            os.unlink(tmp_id.name)
+        finally:
+            if tmp_id is not None:
+                _cleanup_ssh_auth_env(tmp_id)
 
         return GitHelper(
             repo=git.Repo(target_directory),
@@ -172,32 +343,40 @@ class GitHelper:
             cmd_env['GIT_AUTHOR_EMAIL'] = email
             cmd_env['GIT_COMMITTER_EMAIL'] = email
 
-        remote = git.remote.Remote.add(
-            repo=self.repo,
-            name=random_str(),
-            url=url,
-        )
-        logger.debug(f'authenticated {remote.name=} using {auth_type=}')
-
+        remote = None
         try:
+            remote = git.remote.Remote.add(
+                repo=self.repo,
+                name=random_str(),
+                url=url,
+            )
+            logger.debug(f'authenticated {remote.name=} using {auth_type=}')
             yield (cmd_env, remote)
         finally:
-            self.repo.delete_remote(remote)
-            if auth_type is AuthType.SSH:
-                os.unlink(tmp_id.name)
+            try:
+                if remote is not None:
+                    self.repo.delete_remote(remote)
+            finally:
+                if auth_type is AuthType.SSH:
+                    _cleanup_ssh_auth_env(tmp_id)
 
     def submodule_update(self):
         auth_type = self.git_cfg.auth_type
+        tmp_id = None
         if auth_type is AuthType.SSH:
-            cmd_env, _ = _ssh_auth_env(git_cfg=self.git_cfg)
+            cmd_env, tmp_id = _ssh_auth_env(git_cfg=self.git_cfg)
         else:
             cmd_env = {}
 
-        with self.repo.git.custom_environment(**cmd_env):
-            # avoid GitPython's submodule implementation due to bugs and lack of maintenance as
-            # recommended by maintainers:
-            # https://github.com/gitpython-developers/GitPython/discussions/1536
-            self.repo.git.submodule('update')
+        try:
+            with self.repo.git.custom_environment(**cmd_env):
+                # avoid GitPython's submodule implementation due to bugs and lack of maintenance as
+                # recommended by maintainers:
+                # https://github.com/gitpython-developers/GitPython/discussions/1536
+                self.repo.git.submodule('update')
+        finally:
+            if tmp_id is not None:
+                _cleanup_ssh_auth_env(tmp_id)
 
     def _actor(self):
         if not (git_cfg := self.git_cfg):
