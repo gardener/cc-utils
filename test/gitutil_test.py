@@ -91,6 +91,9 @@ def github_metadata(monkeypatch):
     # the fetched keys are cached module-wide; reset it so each test observes its own mock and does
     # not serve keys cached by an earlier test (which would mask the mocked failure paths).
     monkeypatch.setattr(gitutil, '_github_ssh_keys_cache', None)
+    # default to no token so the request shape is deterministic regardless of the caller's env; the
+    # token path is exercised explicitly in test_github_meta_uses_token.
+    monkeypatch.delenv('GITHUB_TOKEN', raising=False)
     response = MagicMock()
     response.__enter__.return_value = response
     response.status_code = 200
@@ -156,6 +159,23 @@ def test_github_published_host_keys(port, extra_hostnames, github_metadata, ssh_
         response.raise_for_status.assert_called_once_with()
     finally:
         os.unlink(known_hosts.name)
+
+
+def test_github_meta_uses_token(github_metadata, ssh_tmpdir, monkeypatch):
+    # an optional GITHUB_TOKEN (mounted as a CI secret) must be sent as a Bearer header to raise the
+    # /meta rate-limit; without it, no Authorization header is sent (see github_metadata default).
+    get, _ = github_metadata
+    monkeypatch.setenv('GITHUB_TOKEN', 'secret-token')
+    os.unlink(gitutil._github_com_known_hosts().name)
+    _, kwargs = get.call_args
+    assert kwargs['headers'].get('Authorization') == 'Bearer secret-token'
+
+
+def test_github_meta_without_token_sends_no_auth(github_metadata, ssh_tmpdir):
+    get, _ = github_metadata
+    os.unlink(gitutil._github_com_known_hosts().name)
+    _, kwargs = get.call_args
+    assert 'Authorization' not in kwargs['headers']
 
 
 @pytest.mark.parametrize('metadata, match', (
