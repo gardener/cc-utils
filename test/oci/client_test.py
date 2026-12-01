@@ -314,3 +314,122 @@ def test_next_paginated_url_stops_on_cross_host():
     hdr_rel = {'Link': '</v2/x/tags/list?last=x>; rel="next"'}
     resolved = u('https://eu.gcr.io/v2/x/tags/list', hdr_rel, 'eu.gcr.io')
     assert resolved.startswith('https://eu.gcr.io/')
+
+
+def test_iter_tags_is_bounded_against_endless_pagination():
+    # a registry that keeps returning a next-url (same-host) must not loop forever
+    client = _client_for_realm_test()
+    calls = {'n': 0}
+
+    def fake_single(url, image_reference, scope):
+        calls['n'] += 1
+        # always hand back another same-host next-url -> would loop forever without a cap
+        return (['t'], 'https://eu.gcr.io/v2/x/tags/list?page=%d' % calls['n'])
+
+    # patch the cap low so the test is fast; the real cap is larger
+    with unittest.mock.patch.object(co, '_MAX_PAGINATION_PAGES', 5):
+        with unittest.mock.patch.object(client, '_tags_single_request', side_effect=fake_single):
+            tags = list(client.iter_tags(image_reference='eu.gcr.io/x:1'))
+
+    # bounded: the loop stops at the cap instead of running forever
+    assert calls['n'] == 5
+    assert tags == ['t'] * 5
+
+
+def test_cross_host_redirect_strips_auth_sync():
+    # Regression guard: verify that the HTTP layer
+    # strips the Authorization header on a cross-host redirect, so credentials scoped to one
+    # registry are never re-sent to a host the response redirected to. The oci client relies on
+    # this (it sets auth/Authorization explicitly and lets requests follow redirects), so if a
+    # future requests version changed this behaviour we must learn via this test.
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    recv = {}
+
+    def serve(handler):
+        srv = HTTPServer(('127.0.0.1', 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, srv.server_address[1]
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            recv['auth'] = self.headers.get('Authorization')
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    target_srv, target_port = serve(Target)
+
+    class Redirector(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header('Location', f'http://127.0.0.1:{target_port}/leak')
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    red_srv, red_port = serve(Redirector)
+
+    requests.get(
+        f'http://127.0.0.1:{red_port}/start',
+        headers={'Authorization': 'Bearer SECRET'},
+    )
+
+    target_srv.shutdown()
+    red_srv.shutdown()
+    assert recv.get('auth') is None, 'Authorization must be stripped on cross-host redirect'
+
+
+def test_cross_host_redirect_strips_auth_async():
+    # async counterpart of the redirect auth-strip regression guard: aiohttp must also strip the
+    # Authorization header on a cross-host redirect. The async oci client relies on this.
+    import asyncio
+    aiohttp = __import__('importlib').util.find_spec('aiohttp')
+    if aiohttp is None:
+        import pytest
+        pytest.skip('aiohttp not installed')
+    import aiohttp
+    from aiohttp import web
+
+    recv = {}
+
+    async def scenario():
+        async def target(request):
+            recv['auth'] = request.headers.get('Authorization')
+            return web.Response(text='ok')
+
+        async def redirector(request):
+            raise web.HTTPFound(location=f'http://127.0.0.1:{target_port}/leak')
+
+        app_t = web.Application()
+        app_t.router.add_get('/leak', target)
+        rt = web.AppRunner(app_t)
+        await rt.setup()
+        st = web.TCPSite(rt, '127.0.0.1', 0)
+        await st.start()
+        target_port = st._server.sockets[0].getsockname()[1]
+
+        app_r = web.Application()
+        app_r.router.add_get('/start', redirector)
+        rr = web.AppRunner(app_r)
+        await rr.setup()
+        sr = web.TCPSite(rr, '127.0.0.1', 0)
+        await sr.start()
+        red_port = sr._server.sockets[0].getsockname()[1]
+
+        async with aiohttp.ClientSession() as session:
+            await session.request(
+                'GET',
+                f'http://127.0.0.1:{red_port}/start',
+                headers={'Authorization': 'Bearer SECRET'},
+            )
+
+        await rt.cleanup()
+        await rr.cleanup()
+
+    asyncio.run(scenario())
+    assert recv.get('auth') is None, 'Authorization must be stripped on cross-host redirect (async)'

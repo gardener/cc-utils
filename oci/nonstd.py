@@ -158,7 +158,15 @@ def _iter_repositories_catalog(
     scope = 'registry:catalog:*'
     url = f'https://{host}/v2/_catalog?n={page_size}'
 
+    pages = 0
     while url:
+        pages += 1
+        if pages > oc._MAX_PAGINATION_PAGES:
+            logger.warning(
+                f'stopping catalog pagination for {host!r} after {oc._MAX_PAGINATION_PAGES} '
+                f'pages (registry may be returning an endless next-url)'
+            )
+            break
         res = client._request(url=url, image_reference=image_reference, scope=scope)
         yield from res.json().get('repositories', [])
         next_url = _parse_catalog_next_url(res.headers.get('Link', ''))
