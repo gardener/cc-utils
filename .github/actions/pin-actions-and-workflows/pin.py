@@ -50,14 +50,6 @@ names are mutable pointers and are never treated as pinned, even though they res
 to commits. Only direct commit SHAs (full or abbreviated) count as pinned. Stale
 SHAs (garbage-collected) correctly return False.
 
-GARBAGE COLLECTION
-------------------
-Force-pushing the target branch makes previous tip commits unreachable. To prevent
-git GC from collecting them (so that old pinned commit digests remain resolvable),
-this tool creates a preservation ref at `refs/tags/fixated/<own-commit-digest>` for every
-processed own commit. These refs are outside `refs/heads/` and do not clutter the
-branch list, but keep the commit objects alive indefinitely.
-
 CLI USAGE (for local testing)
 ------------------------------
   ./pin.py \\
@@ -358,16 +350,13 @@ def _move_target_branch(
     repository_full_name: str,
     target_branch: str,
     tip: str,
-    own_digest: str,
     host: str | None = None,
 ) -> None:
     '''
-    point the target branch (e.g. v1) at `tip` and create the preservation ref
-    refs/tags/fixated/<own-digest> (GC-protection for old pinned digests), both via the REST
-    git-refs API.
+    point the target branch (e.g. v1) at `tip` via the REST git-refs API.
 
     The whole pin-chain is authored server-side via createCommitOnBranch, so `tip` only exists on
-    the remote - it was never fetched into the local repo. Moving the refs over REST (rather than
+    the remote - it was never fetched into the local repo. Moving the ref over REST (rather than
     `git push <tip>:<ref>`) therefore avoids a `bad object` failure without having to fetch the
     chain just to advance a pointer. The branch move is a deliberate force (a pin-run fully rewrites
     the branch, so a non-fast-forward update is expected); REST has no force-with-lease equivalent.
@@ -382,20 +371,6 @@ def _move_target_branch(
     )
     response.raise_for_status()
     logger.info('Moved %s/%s -> %s', repository_full_name, target_branch, tip)
-
-    preservation_ref = f'refs/tags/fixated/{own_digest}'
-    response = session.post(
-        f'{base}/repos/{owner}/{repo}/git/refs',
-        json={'ref': preservation_ref, 'sha': tip},
-    )
-    # a re-run with the same own-digest re-creates an existing preservation ref: POST /git/refs
-    # returns 422 ("Reference already exists"). The old `git push` (no --force) rejected this too,
-    # so tolerate it rather than fail the whole pin-run.
-    if response.status_code == 422:
-        logger.info('Preservation ref %s already exists - leaving as-is', preservation_ref)
-    else:
-        response.raise_for_status()
-        logger.info('Created preservation ref %s -> %s', preservation_ref, tip)
 
 
 def _delete_signing_branch(
@@ -705,7 +680,6 @@ def create_pinned_branch(
             repository_full_name=repository_full_name,
             target_branch=target_branch,
             tip=current,
-            own_digest=own_digest,
             host=resolved_host,
         )
         logger.info('Done. Pinned tip: %s', current)
