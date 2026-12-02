@@ -67,6 +67,9 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: echo "::add-mask::${{ inputs.token }}"
     - name: install-gardener-gha-libs
       uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
     - name: signed-commit

@@ -133,6 +133,12 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: |
+        if [ -n '${{ inputs.token }}' ]; then
+          echo "::add-mask::${{ inputs.token }}"
+        fi
     - name: preprocess-inputs
       id: preprocess
       shell: bash

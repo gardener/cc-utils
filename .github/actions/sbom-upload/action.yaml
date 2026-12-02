@@ -85,6 +85,9 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: echo "::add-mask::${{ inputs.gcs-token }}"
     - name: Resolve run-key
       id: resolve-run-key
       shell: bash
