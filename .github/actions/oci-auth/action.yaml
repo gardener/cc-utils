@@ -63,7 +63,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@88114045aaac2c3cf1e43f9607fbc72314b6e4f1
     - name: OCI Auth
       id: oci-auth
       shell: python
