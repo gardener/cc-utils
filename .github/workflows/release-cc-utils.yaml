@@ -73,7 +73,7 @@ jobs:
       id-token: write
     steps:
       - name: Retrieve Distribution Packages
-        uses: gardener/cc-utils/.github/actions/download-artifact@master
+        uses: gardener/cc-utils/.github/actions/download-artifact@115493855a5854dbb0a9ad6c8130e2b379f713de
         with:
           name: distribution-packages
           path: /tmp/dist
