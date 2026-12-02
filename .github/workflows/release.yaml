@@ -88,6 +88,21 @@ on:
           release-commit. Passed through to the `release` action's equally-named input. When empty
           (the default), the release-commit is tagged as before. Must not be combined with
           `release-commit-target: tag`.
+      pre-signed-release-commit-digest:
+        required: false
+        default: ''
+        type: string
+        description: |
+          Passed through to the `release` action's equally-named input. When set, the release-commit
+          is assumed already signed upstream and is not signed again. Empty (default) = unchanged.
+      release-commit-objects-artefact:
+        required: false
+        default: release-commit-objects
+        type: string
+        description: |
+          Name of the `capture-commit` artifact the release action imports the release-commit from.
+          Defaults to the unsigned commit from `prepare`; callers that sign upstream pass the signed
+          artifact instead.
       next-version:
         required: false
         default: bump-minor
@@ -452,9 +467,10 @@ jobs:
           component-descriptor-artifact: ${{ steps.component-descriptor.outputs.component-descriptor-artifact }}
           component-descriptor-blobs-dir: /tmp/ocm/blobs.d
           release-commit-objects: ${{ inputs.release-commit-objects }}
-          release-commit-objects-artefact: release-commit-objects
+          release-commit-objects-artefact: ${{ inputs.release-commit-objects-artefact }}
           release-commit-target: ${{ inputs.release-commit-target }}
           release-tag-commitish: ${{ inputs.release-tag-commitish }}
+          pre-signed-release-commit-digest: ${{ inputs.pre-signed-release-commit-digest }}
           next-version: ${{ steps.prep-next-version.outputs.next-version }}
           next-version-commit-message: "next version: ${version}"
           next-version-callback-action-path: ${{ inputs.next-version-callback-action-path }}

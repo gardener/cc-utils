@@ -142,7 +142,7 @@ class ReleaseRun:
     '''Execute the relevant real composite-action steps, replacing only external mutations.'''
     names = {
         'write-component-descriptor-from-input', 'read-release-tag',
-        'reuse-existing-release-commit', 'read-release-commit-message',
+        'reuse-existing-release-commit', 'resolve-reuse-digest', 'read-release-commit-message',
         'capture-release-commit-for-signing', 'create-release-signing-branch',
         'sign-release-commit', 'save-release-commit-digest', 'preprocess',
         'patch-descriptor-main-source-commit', 'publish OCM Component-Descriptor', 'push tag-ref',
