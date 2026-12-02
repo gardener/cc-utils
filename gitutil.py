@@ -119,9 +119,9 @@ def _fetch_github_ssh_keys() -> list[str]:
         headers = {'Accept': 'application/vnd.github+json'}
         # /meta works unauthenticated, but the unauthenticated limit is 60 req/h per source-IP
         # (shared across everything behind a runner's egress IP). an optional token -- mounted into
-        # GITHUB_TOKEN as CI secrets conventionally are -- raises this to 5000 req/h. the token only
-        # affects rate-limiting here, not the returned keys, so it stays optional and absence is
-        # fine.
+        # GITHUB_TOKEN as CI secrets conventionally are -- raises this to 5000 req/h. the token
+        # only affects rate-limiting here, not the returned keys, so it stays optional and its
+        # absence is fine.
         if token := os.environ.get('GITHUB_TOKEN'):
             headers['Authorization'] = f'Bearer {token}'
 
