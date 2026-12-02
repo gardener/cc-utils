@@ -106,6 +106,9 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: echo "::add-mask::${{ inputs.gh-token }}"
     - id: repo-metadata
       uses: gardener/cc-utils/.github/actions/repo-metadata@master
       with:

@@ -29,6 +29,9 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: echo "::add-mask::${{ inputs.gcs-token }}"
     - name: List versions
       id: list
       shell: bash

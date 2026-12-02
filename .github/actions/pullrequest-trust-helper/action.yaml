@@ -37,6 +37,12 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: |
+        if [ -n '${{ inputs.github-token }}' ]; then
+          echo "::add-mask::${{ inputs.github-token }}"
+        fi
     - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
     - name: check-event
       id: check

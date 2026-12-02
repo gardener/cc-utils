@@ -91,6 +91,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: echo "::add-mask::${{ inputs.gcs-token }}"
     - name: Set release status
       shell: bash
       env:

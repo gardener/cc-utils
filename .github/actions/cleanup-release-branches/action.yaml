@@ -27,6 +27,12 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: |
+        if [ -n '${{ inputs.github-token }}' ]; then
+          echo "::add-mask::${{ inputs.github-token }}"
+        fi
     - name: Cleanup Release Branches
       shell: bash
       env:

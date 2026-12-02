@@ -241,6 +241,13 @@ defaults:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: |
+        echo "::add-mask::${{ inputs.github-token }}"
+        if [ -n '${{ inputs.git-push-token }}' ]; then
+          echo "::add-mask::${{ inputs.git-push-token }}"
+        fi
     - name: validate-inputs
       shell: bash
       run: |

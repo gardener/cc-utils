@@ -118,6 +118,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: mask-sensitive-inputs
+      shell: bash
+      run: echo "::add-mask::${{ inputs.gh-token }}"
     - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
     - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
     - name: download-component-descriptor-artifact

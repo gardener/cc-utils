@@ -127,6 +127,9 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: mask-github-token
+      shell: bash
+      run: echo "::add-mask::${{ inputs.github-token }}"
     - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       with:
@@ -158,9 +161,6 @@ runs:
         cat <<EOF > /tmp/ocm-repositories
         ${{ inputs.ocm-repositories }}
         EOF
-        cat <<EOF > /tmp/github-token
-        ${{ inputs.github-token }}
-        EOF
     - name: prepare-action
       if: ${{ inputs.prepare-action-path != '' }}
       shell: bash
@@ -179,6 +179,8 @@ runs:
         gh-token: ${{ github.server_url == 'https://github.com' && inputs.github-token || '' }} # only try to authenticate for gh-com
     - name: create-and-update-upgrade-pullrequests
       shell: python
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
       run: |
         import os
         import sys
@@ -237,8 +239,7 @@ runs:
           for component_policy_raw in component_policies_raw
         ]
 
-        with open('/tmp/github-token') as f:
-          github_token = f.read().strip()
+        github_token = os.environ['GITHUB_TOKEN']
 
         host, org, repo = github.host_org_and_repo()
         github_api = github.github_api(token=github_token)
