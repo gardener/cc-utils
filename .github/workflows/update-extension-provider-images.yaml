@@ -56,7 +56,7 @@ jobs:
 
       - name: Run image update action
         id: image_update
-        uses: gardener/cc-utils/.github/actions/update-extension-provider-images@master
+        uses: gardener/cc-utils/.github/actions/update-extension-provider-images@79083dc103b060e7106c3e6f964a9191cf86629d
         with:
           images-yaml-path: ${{ inputs.images-yaml-path }}
           release-notes-path: ${{ inputs.release-notes-path }}
@@ -77,7 +77,7 @@ jobs:
             echo "notes_content=" >> $GITHUB_OUTPUT
           fi
 
-      - uses: gardener/cc-utils/.github/actions/github-auth@master
+      - uses: gardener/cc-utils/.github/actions/github-auth@2af080ad5125114e2480a23b8de87fe44664fb2b
         if: ${{ vars.FEDERATED_GITHUB_ACCESS_TOKEN_SERVER != '' }}
         id: fed-token
         with:
@@ -116,7 +116,7 @@ jobs:
       - name: Create signed upgrade commit
         if: steps.check_changes.outputs.changes_detected == 'true'
         id: sign-commit
-        uses: gardener/cc-utils/.github/actions/signed-commit@master
+        uses: gardener/cc-utils/.github/actions/signed-commit@51c81a2772f1bd049147583cbcdd22abc57aa80e
         with:
           token: ${{ steps.fed-token.outputs.token }}
           branch: ${{ inputs.branch-name }}
