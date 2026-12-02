@@ -107,7 +107,7 @@ runs:
   using: composite
   steps:
     - id: repo-metadata
-      uses: gardener/cc-utils/.github/actions/repo-metadata@master
+      uses: gardener/cc-utils/.github/actions/repo-metadata@88114045aaac2c3cf1e43f9607fbc72314b6e4f1
       with:
         gh-token: ${{ inputs.gh-token }}
     - name: params
