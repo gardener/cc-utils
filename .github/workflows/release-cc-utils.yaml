@@ -43,7 +43,7 @@ jobs:
     outputs:
       signed-digest: ${{ steps.save.outputs.digest }}
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@144ed028d31c80b0e08d32f767f0024595d3a6c9
         id: checkout
         with:
           fetch-depth: 0  # import-commit rebases onto the captured commit's parent
@@ -52,7 +52,7 @@ jobs:
           github-auth-token-permissions: |
             contents: write
       - name: import-release-commit
-        uses: gardener/cc-utils/.github/actions/import-commit@master
+        uses: gardener/cc-utils/.github/actions/import-commit@969d63f22c738321522edbaa8e082ee4ffccc66e
         with:
           commit-objects-artefact: release-commit-objects
           after-import: rebase
@@ -115,7 +115,7 @@ jobs:
           echo "name=${signing_branch}" >> "${GITHUB_OUTPUT}"
       - name: sign-release-commit
         id: sign
-        uses: gardener/cc-utils/.github/actions/signed-commit@master
+        uses: gardener/cc-utils/.github/actions/signed-commit@51c81a2772f1bd049147583cbcdd22abc57aa80e
         with:
           token: ${{ steps.checkout.outputs.token }}
           branch: ${{ steps.signing-branch.outputs.name }}
@@ -138,7 +138,7 @@ jobs:
           git reset --hard "${SIGNED_OID}"
           echo "digest=${SIGNED_OID}" >> "${GITHUB_OUTPUT}"
       - name: capture-signed-release-commit
-        uses: gardener/cc-utils/.github/actions/capture-commit@master
+        uses: gardener/cc-utils/.github/actions/capture-commit@0054c784a91436bce7a95f025a0d4d0fe02f45ba
         with:
           timestamp-reference: /tmp/timestamp-ref
           to-artefact: signed-release-commit-objects
@@ -209,7 +209,7 @@ jobs:
       id-token: write
     steps:
       - name: Retrieve Distribution Packages
-        uses: gardener/cc-utils/.github/actions/download-artifact@master
+        uses: gardener/cc-utils/.github/actions/download-artifact@2af080ad5125114e2480a23b8de87fe44664fb2b
         with:
           name: distribution-packages
           path: /tmp/dist
