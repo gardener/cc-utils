@@ -47,6 +47,17 @@ inputs:
   release-commit-digest:
     description: |
       release-commit-digest (necessary, unless capture-commit's special-ref is not present)
+  pre-signed-release-commit-digest:
+    required: false
+    default: ''
+    description: |
+      Optional digest of a release-commit already signed server-side (via `createCommitOnBranch`) by
+      an upstream step, e.g. a sign-job before pinning. When set, this action does not sign again: it
+      skips `sign-release-commit` and uses the passed digest, like the `reuse-existing-release-commit`
+      retry-path does for an already-published verified tag.
+
+      When empty (default), behaviour is unchanged (the imported release-commit is signed here), so
+      consumers that neither pin nor sign upstream are unaffected.
   release-commit-target:
     type: choice
     description: |
@@ -297,11 +308,22 @@ runs:
       run: |
         set -euo pipefail
         python3 "${GITHUB_ACTION_PATH}/release_retry.py" --tag-ref "${TAG_REF}"
+    # A pre-signed digest (upstream sign-job) or a reused verified tag (retry-path) both mean "already
+    # signed". Combine into one reuse-digest that gates signing below; empty => sign here (as before).
+    - name: resolve-reuse-digest
+      id: reuse
+      shell: bash
+      env:
+        PRE_SIGNED: ${{ inputs.pre-signed-release-commit-digest }}
+        REUSED: ${{ steps.existing-release-commit.outputs.digest }}
+      run: |
+        set -euo pipefail
+        echo "digest=${PRE_SIGNED:-${REUSED}}" >> "${GITHUB_OUTPUT}"
     # The imported release-commit is authored locally, hence unsigned. Re-create it server-side via
     # createCommitOnBranch so it is "Verified". After import, HEAD is the release-commit, HEAD~1 its
     # parent.
     - name: read-release-commit-message
-      if: ${{ steps.existing-release-commit.outputs.digest == '' }}
+      if: ${{ steps.reuse.outputs.digest == '' }}
       id: release-commit-message
       shell: bash
       run: |
@@ -313,7 +335,7 @@ runs:
           echo "__RELEASE_COMMIT_MSG__"
         } >> "${GITHUB_OUTPUT}"
     - name: capture-release-commit-for-signing
-      if: ${{ steps.existing-release-commit.outputs.digest == '' }}
+      if: ${{ steps.reuse.outputs.digest == '' }}
       id: release-parent
       shell: bash
       run: |
@@ -329,7 +351,7 @@ runs:
         echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
         echo "source-commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
     - name: create-release-signing-branch
-      if: ${{ steps.existing-release-commit.outputs.digest == '' }}
+      if: ${{ steps.reuse.outputs.digest == '' }}
       id: signing-branch
       shell: bash
       env:
@@ -361,7 +383,7 @@ runs:
         echo "expected-oid=${PARENT}" >> "${GITHUB_OUTPUT}"
         echo "name=${signing_branch}" >> "${GITHUB_OUTPUT}"
     - name: sign-release-commit
-      if: ${{ steps.existing-release-commit.outputs.digest == '' }}
+      if: ${{ steps.reuse.outputs.digest == '' }}
       id: sign-release-commit
       uses: gardener/cc-utils/.github/actions/signed-commit@master
       with:
@@ -376,8 +398,8 @@ runs:
       id: save-release-commit-digest
       shell: bash
       env:
-        REUSED_OID: ${{ steps.existing-release-commit.outputs.digest }}
-        SIGNED_OID: ${{ steps.existing-release-commit.outputs.digest || steps.sign-release-commit.outputs.commit-sha }}
+        REUSED_OID: ${{ steps.reuse.outputs.digest }}
+        SIGNED_OID: ${{ steps.reuse.outputs.digest || steps.sign-release-commit.outputs.commit-sha }}
       run: |
         set -euo pipefail
         test -n "${SIGNED_OID}"
