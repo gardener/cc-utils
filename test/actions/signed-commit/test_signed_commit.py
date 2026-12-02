@@ -317,6 +317,97 @@ def test_endpoint_defaults_and_ghes():
     assert sc._graphql_endpoint('github.tools.sap') == 'https://github.tools.sap/api/graphql'
 
 
+# --- create_signed_commit: transient-failure retry (gateway statuses + connection errors) ---
+import requests.exceptions
+
+
+def _http_response(status_code, response_json=None):
+    '''A Mock response that behaves like requests.Response for status handling: a real
+    status_code and a raise_for_status that raises HTTPError for >= 400 (as requests does).'''
+    response = unittest.mock.Mock()
+    response.status_code = status_code
+    response.json.return_value = response_json or {}
+
+    def raise_for_status():
+        if status_code >= 400:
+            raise requests.exceptions.HTTPError(f'{status_code} Server Error')
+
+    response.raise_for_status.side_effect = raise_for_status
+    return response
+
+
+def _session_returning(responses):
+    '''Build a session whose .post returns each entry of `responses` in turn. An entry that is an
+    Exception instance is raised instead of returned (to simulate Timeout/ConnectionError).'''
+    session = unittest.mock.Mock()
+    it = iter(responses)
+
+    def post(url, json=None, **kwargs):
+        item = next(it)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    session.post.side_effect = post
+    return session
+
+
+def test_retries_on_gateway_status_then_succeeds(monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)  # no real backoff waits
+    ok = _http_response(200, _signed_commit_response('signed-after-retry'))
+    session = _session_returning([
+        _http_response(504), _http_response(502), ok,
+    ])
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')],
+        )
+    assert oid == 'signed-after-retry'
+    assert session.post.call_count == 3
+
+
+def test_retries_on_connection_error_then_succeeds(monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    ok = _http_response(200, _signed_commit_response('signed-after-conn-retry'))
+    session = _session_returning([
+        requests.exceptions.ConnectionError('boom'),
+        requests.exceptions.Timeout('slow'),
+        ok,
+    ])
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')],
+        )
+    assert oid == 'signed-after-conn-retry'
+    assert session.post.call_count == 3
+
+
+def test_exhausts_retries_on_persistent_gateway_status(monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning([_http_response(504) for _ in range(5)])
+    with _patch_api(session):
+        with pytest.raises(requests.exceptions.HTTPError, match='504'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+                changes=[sc.FileChange(path='a', content=b'x')],
+            )
+    assert session.post.call_count == 5  # max_attempts, then final raise_for_status surfaces it
+
+
+def test_non_retryable_http_status_is_not_retried(monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning([_http_response(422)])  # client error: must not retry
+    with _patch_api(session):
+        with pytest.raises(requests.exceptions.HTTPError, match='422'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+                changes=[sc.FileChange(path='a', content=b'x')],
+            )
+    session.post.assert_called_once()
+
+
 # These tests keep Git real, and replace only the GitHub GraphQL boundary.
 def _commit(repo, message='change'):
     _git(repo, 'add', '-A')
