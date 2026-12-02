@@ -240,14 +240,16 @@ def create_signed_commit(
 
     session = github.github_api(token=token).session
 
-    # createCommitOnBranch signs the commit server-side over the whole file-tree, which can take
-    # noticeably longer than github3.py's 10s default read-timeout when the tree is large or the
-    # API is under load. A single slow response would otherwise abort an entire ~60-commit pin
-    # chain with no retry. Use a generous explicit timeout and a bounded exponential backoff over
-    # transient connection/timeout errors (the mutation is effectively idempotent for our use: a
-    # retried success re-creates the same tree, and expectedHeadOid guards against double-apply).
+    # createCommitOnBranch signs server-side and can be slow or transiently fail under load.
+    # Retry over a bounded exponential backoff - the mutation is idempotent for our use
+    # (expectedHeadOid guards against double-apply). Two failure shapes must both be retried:
+    # connection errors (raised), and gateway/throttling statuses (429/502/503/504, returned as a
+    # normal response - without this a 504 slips past raise_for_status() and leaves the commit
+    # unsigned).
     endpoint = _graphql_endpoint(host)
     max_attempts = 5
+    retryable_statuses = frozenset((429, 502, 503, 504))
+    response = None
     for attempt in range(1, max_attempts + 1):
         try:
             response = session.post(
@@ -255,7 +257,6 @@ def create_signed_commit(
                 json={'query': _MUTATION, 'variables': variables},
                 timeout=(10, 60),
             )
-            break
         except (
             requests.exceptions.Timeout,
             requests.exceptions.ConnectionError,
@@ -268,6 +269,20 @@ def create_signed_commit(
                 f'{attempt}/{max_attempts}; retrying in {backoff}s'
             )
             time.sleep(backoff)
+            continue
+
+        # a retryable status is a successful POST, not an exception - retry in-loop, and on the
+        # final attempt fall through to raise_for_status() below.
+        if response.status_code in retryable_statuses and attempt < max_attempts:
+            backoff = 2 ** (attempt - 1)
+            print(
+                f'createCommitOnBranch POST returned HTTP {response.status_code} on attempt '
+                f'{attempt}/{max_attempts}; retrying in {backoff}s'
+            )
+            time.sleep(backoff)
+            continue
+
+        break
     response.raise_for_status()
     payload = response.json()
 
