@@ -61,3 +61,30 @@ def test_iter_repositories_catalog_follows_same_host_next_url():
     assert repos == ['team/a', 'team/b']
     assert len(requested_urls) == 2
     assert all('eu.gcr.io' in u for u in requested_urls)
+
+
+def test_iter_repositories_catalog_is_bounded_against_endless_pagination():
+    # a registry returning an endless same-host catalog Link chain must not loop forever
+    client = unittest.mock.MagicMock(spec=oc.Client)
+    client.disable_tls_validation = False
+
+    calls = {'n': 0}
+
+    def fake_request(url, image_reference, scope):
+        calls['n'] += 1
+        return _resp(
+            ['team/%d' % calls['n']],
+            link='<https://eu.gcr.io/v2/_catalog?last=%d>; rel="next"' % calls['n'],
+        )
+
+    client._request.side_effect = fake_request
+
+    image_reference = om.OciImageReference('eu.gcr.io/team/a:1')
+    with unittest.mock.patch.object(oc, '_MAX_PAGINATION_PAGES', 5):
+        repos = list(
+            nonstd._iter_repositories_catalog(client=client, image_reference=image_reference)
+        )
+
+    # bounded at the cap instead of looping forever
+    assert calls['n'] == 5
+    assert len(repos) == 5

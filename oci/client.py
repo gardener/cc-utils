@@ -270,6 +270,10 @@ _SPLIT_HOST_TOKEN_SERVICES = {
     'registry-1.docker.io': {'auth.docker.io'},
 }
 
+# upper bound on pages followed during Link-header pagination; a registry that keeps returning a
+# next-url (even same-host) must not be able to hold a client in an unbounded loop
+_MAX_PAGINATION_PAGES = 10_000
+
 
 def _normalise_netloc(netloc: str, scheme: str='https') -> str:
     netloc = netloc.lower()
@@ -1274,7 +1278,16 @@ class Client:
 
         url = self.routes.ls_tags_url(image_reference=image_reference)
 
+        pages = 0
         while url:
+            pages += 1
+            if pages > _MAX_PAGINATION_PAGES:
+                logger.warning(
+                    f'stopping tag pagination for {image_reference!r} after '
+                    f'{_MAX_PAGINATION_PAGES} pages (registry may be returning an endless '
+                    f'next-url)'
+                )
+                break
             tags, url = self._tags_single_request(
                 url=url,
                 image_reference=image_reference,
