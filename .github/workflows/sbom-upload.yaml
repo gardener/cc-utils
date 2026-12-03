@@ -14,7 +14,7 @@ name: Upload SBOMs to GCS
 #
 #   jobs:
 #     sbom-upload:
-#       uses: gardener/cc-utils/.github/workflows/sbom-upload.yaml@v1
+#       uses: gardener/cc-utils/.github/workflows/sbom-upload.yaml@master
 #       with:
 #         ocm-component: 'github.com/my-org/my-component:1.2.3'
 #         ocm-repositories: |

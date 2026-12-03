@@ -10,7 +10,7 @@ name: Set Cumulus SBOM release status
 #
 #   jobs:
 #     set-status:
-#       uses: gardener/cc-utils/.github/workflows/sbom-set-status.yaml@v1
+#       uses: gardener/cc-utils/.github/workflows/sbom-set-status.yaml@master
 #       with:
 #         run-key: '1.2795.0'
 #         release-status: released

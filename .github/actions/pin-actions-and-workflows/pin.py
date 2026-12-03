@@ -10,29 +10,26 @@ commit touching an action or workflow immediately affects all in-flight and futu
 workflow runs that reference it — there is no way to pin to a specific, immutable
 version of a co-located action or workflow.
 
-This tool solves that by producing a *pinned* view of the repository on a separate
-target branch (default: `v1`). On that branch, every `uses:` reference to an action
-or workflow in this repository is rewritten from `@<branch>` to `@<sha>`, working
-recursively from leaves to roots so that the entire dependency tree is consistently
-frozen. The result is that any commit SHA ever pointed to by the target branch
-represents a fully self-consistent, immutable snapshot of the action/workflow tree.
+This tool solves that by producing a *pinned* view of the repository as a chain of
+GitHub-signed commits. In that chain, every `uses:` reference to an action or workflow
+in this repository is rewritten from `@<branch>` to `@<sha>`, working recursively from
+leaves to roots so that the entire dependency tree is consistently frozen. The chain
+tip is a fully self-consistent, immutable snapshot of the action/workflow tree, which
+the release pipeline publishes as the immutable GitHub-release tag.
 
 APPROACH
 --------
-After every push to the own branch (default: `master`), a pipeline runs this
-tool, which:
+The release pipeline runs this tool, which:
 
   1. Resolves the full dependency graph of all actions and workflows.
   2. Rewrites references leaf-first (topological order), so that when a parent is
      rewritten, all files it references already point at pinned commits.
-  3. For each file that needs rewriting, creates a minimal git commit containing
+  3. For each file that needs rewriting, creates a minimal signed commit containing
      only that file's change, recording the own commit digest in the commit message.
-  4. Force-pushes the resulting chain of commits to the target branch.
+  4. Returns the resulting chain tip so the pipeline can tag it as an immutable release.
 
-Consumers may reference:
-  - `@<target-branch>` — always tracks the latest pinned state (equivalent to
-    currently tracking `@master`, but with consistent transitive pinning)
-  - `@<commit-digest>` — fully immutable; the entire transitive closure is frozen
+Consumers may reference `@<commit-digest>` (or the immutable release tag pointing at
+it) — fully immutable, with the entire transitive closure frozen at that digest.
 
 YAML PARSING
 ------------
@@ -54,8 +51,7 @@ CLI USAGE (for local testing)
 ------------------------------
   ./pin.py \\
       [--repo-root /path/to/repo]   # defaults to repo root relative to script
-      [--own-branch master]         # defaults to master
-      [--target-branch v1]          # defaults to v1
+      [--own-ref master]            # defaults to master
       [--own-org gardener]          # defaults to origin remote org
       [--own-repo cc-utils]         # defaults to origin remote repo name
       [--verbose / -v]              # extra logging
@@ -337,42 +333,6 @@ def _create_signing_branch(
     return branch
 
 
-def _rest_api_base(host: str | None) -> str:
-    '''REST base-url for `host` (mirrors signed_commit._graphql_endpoint's host-switch).'''
-    if not host or host == 'github.com':
-        return 'https://api.github.com'
-    return f'https://{host}/api/v3'
-
-
-def _move_target_branch(
-    *,
-    token: str,
-    repository_full_name: str,
-    target_branch: str,
-    tip: str,
-    host: str | None = None,
-) -> None:
-    '''
-    point the target branch (e.g. v1) at `tip` via the REST git-refs API.
-
-    The whole pin-chain is authored server-side via createCommitOnBranch, so `tip` only exists on
-    the remote - it was never fetched into the local repo. Moving the ref over REST (rather than
-    `git push <tip>:<ref>`) therefore avoids a `bad object` failure without having to fetch the
-    chain just to advance a pointer. The branch move is a deliberate force (a pin-run fully rewrites
-    the branch, so a non-fast-forward update is expected); REST has no force-with-lease equivalent.
-    '''
-    owner, repo = repository_full_name.split('/', 1)
-    session = sign_pin_commit.signed_commit.github.github_api(token=token).session
-    base = _rest_api_base(host)
-
-    response = session.patch(
-        f'{base}/repos/{owner}/{repo}/git/refs/heads/{target_branch}',
-        json={'sha': tip, 'force': True},
-    )
-    response.raise_for_status()
-    logger.info('Moved %s/%s -> %s', repository_full_name, target_branch, tip)
-
-
 def _delete_signing_branch(
     *,
     repo: gitpython.Repo,
@@ -527,7 +487,6 @@ def create_pinned_branch(
     *,
     repo_root: str,
     own_ref: str,
-    target_branch: str,
     own_org: str | None,
     own_repo: str | None,
     token: str,
@@ -536,15 +495,14 @@ def create_pinned_branch(
     bundle_action_prefix: str = '.github/actions/install-gardener-gha-libs',
 ) -> str | None:
     '''
-    Build GitHub-signed pinned commits via createCommitOnBranch and move the target branch to the
-    resulting tip. The signed-commit chain is built on a throwaway signing-branch; the target
-    branch (e.g. v1) is moved at the end.
+    Build GitHub-signed pinned commits via createCommitOnBranch and return the resulting chain tip.
+    The signed-commit chain is built on a throwaway signing-branch, which is deleted at the end.
 
     If bundle_dir is given, its contents are copied into <bundle_action_prefix>/_bundle/ and the
     action YAML at that prefix is rewritten to install from the bundle instead of cloning.
 
-    Returns the pinned chain tip (the transitively-frozen snapshot a consumer may tag immutably),
-    or None when nothing needed rewriting (no commits were created, target branch left unchanged).
+    Returns the pinned chain tip (the transitively-frozen snapshot the release pipeline tags as the
+    immutable release), or None when nothing needed rewriting (no commits were created).
     '''
     repo = gitpython.Repo(repo_root)
 
@@ -569,16 +527,16 @@ def create_pinned_branch(
     # TopologicalSorter yields leaves (no deps) first — exactly what we need
     ordered_prefixes = graphlib.TopologicalSorter(dep_graph).static_order()
 
-    # The commit target is the origin remote (where createCommitOnBranch authors and where we push
-    # the target branch). This is the push target, NOT own_org/own_repo (which only identifies
-    # whose `uses:` references get rewritten — usually the same repo, but not when pinning a
-    # different repo's refs, e.g. a fork pinning upstream refs).
+    # The commit target is the origin remote (where createCommitOnBranch authors the chain). This
+    # is the push target, NOT own_org/own_repo (which only identifies whose `uses:` references get
+    # rewritten — usually the same repo, but not when pinning a different repo's refs, e.g. a fork
+    # pinning upstream refs).
     push_org, push_repo = _org_and_repo_from_remote(repo)
     repository_full_name = f'{push_org}/{push_repo}'
     bundle_rel = '_bundle'
 
-    # Real run: build the signed-commit chain on a throwaway signing-branch, then move the target
-    # branch. signing_branch and host are resolved lazily on the first commit so an empty run stays
+    # Real run: build the signed-commit chain on a throwaway signing-branch, then return its tip.
+    # signing_branch and host are resolved lazily on the first commit so an empty run stays
     # remote-free. The whole phase runs under one try/finally so a failure still deletes the branch.
     signing_branch: str | None = None
     resolved_host: str | None = None
@@ -594,7 +552,7 @@ def create_pinned_branch(
 
                 # --- bundling pass: the whole bundle becomes ONE signed commit (before rewrites).
                 #     createCommitOnBranch carries all additions in a single mutation, so there is no
-                #     need (and it would bloat the v1 chain) to sign one commit per bundle file.
+                #     need (and it would bloat the chain) to sign one commit per bundle file.
                 bundle_files = list(_iter_bundle_files(
                     worktree_path=worktree_path,
                     bundle_dir=bundle_dir,
@@ -672,16 +630,9 @@ def create_pinned_branch(
                 repo.git.worktree('remove', '--force', worktree_path)
 
         if commit_count == 0:
-            logger.info('No rewrites were necessary; target branch unchanged')
+            logger.info('No rewrites were necessary; nothing pinned')
             return None
 
-        _move_target_branch(
-            token=token,
-            repository_full_name=repository_full_name,
-            target_branch=target_branch,
-            tip=current,
-            host=resolved_host,
-        )
         logger.info('Done. Pinned tip: %s', current)
         return current
     finally:
@@ -703,11 +654,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         '--own-ref',
         default='master',
         help='Ref (branch name or commit digest) to read from (default: master)',
-    )
-    parser.add_argument(
-        '--target-branch',
-        default='v1',
-        help='Branch to push pinned commits to (default: v1)',
     )
     parser.add_argument(
         '--own-org',
@@ -769,7 +715,6 @@ def main(argv: list[str] | None = None) -> None:
     tip = create_pinned_branch(
         repo_root=args.repo_root,
         own_ref=args.own_ref,
-        target_branch=args.target_branch,
         own_org=args.own_org,
         own_repo=args.own_repo,
         token=args.token,
