@@ -29,8 +29,39 @@ inputs:
     default: ${{ github.repository }}
     description: the `<org>/<repo>` to commit to.
   branch:
-    required: true
-    description: the branch (short name, without `refs/heads/`) to commit onto. Must already exist.
+    required: false
+    default: ''
+    description: |
+      the branch (short name, without `refs/heads/`) to commit onto. Must already exist. Exactly one
+      of `branch` or `manage-signing-branch: true` must be given: pass `branch` to commit onto an
+      existing (typically persistent) branch, or set `manage-signing-branch` to have the action own a
+      throwaway signing-branch itself.
+  manage-signing-branch:
+    required: false
+    default: 'false'
+    description: |
+      When 'true', the action owns a throwaway signing-branch lifecycle instead of committing onto a
+      caller-provided `branch`: it create-only-pushes a fresh branch at `expected-head-oid`, runs
+      `createCommitOnBranch` onto it, then deletes it on exit (even on failure). The caller then needs
+      no branch bookkeeping - it passes only `source-commit` + `expected-head-oid` + `message`.
+
+      Requires `expected-head-oid` (the throwaway branch is created at it). Must NOT be combined with
+      a caller-provided `branch`. Do NOT use this to commit onto a persistent branch (e.g. a bump
+      onto the release-branch) - pass an existing `branch` and leave this 'false' for that.
+  signing-branch-prefix:
+    required: false
+    default: 'signing'
+    description: |
+      namespace (ref prefix) for the throwaway signing-branch, e.g. 'release-signing'. Only used when
+      `manage-signing-branch` is 'true'.
+  fetch-signed-commit:
+    required: false
+    default: 'false'
+    description: |
+      When 'true', after signing, fetch the signed commit from origin and `git reset --hard` local
+      HEAD onto it, so subsequent local steps (e.g. `capture-commit`, tag/branch pushes) observe the
+      signed commit rather than the unsigned local one. Discards any uncommitted worktree state, so
+      only enable it when HEAD is the commit just signed. Typically paired with `manage-signing-branch`.
   message:
     required: true
     description: the commit-message (headline).
@@ -72,13 +103,68 @@ runs:
       run: echo "::add-mask::${{ inputs.token }}"
     - name: install-gardener-gha-libs
       uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - name: validate-inputs
+      shell: bash
+      env:
+        BRANCH: ${{ inputs.branch }}
+        MANAGE: ${{ inputs.manage-signing-branch }}
+        EXPECTED_HEAD_OID: ${{ inputs.expected-head-oid }}
+      run: |
+        set -euo pipefail
+        # exactly one of: commit onto an existing `branch`, or let the action own a throwaway one.
+        if [ "${MANAGE}" = 'true' ]; then
+          if [ -n "${BRANCH}" ]; then
+            echo "error: manage-signing-branch must not be combined with an explicit branch"
+            exit 1
+          fi
+          if [ -z "${EXPECTED_HEAD_OID}" ]; then
+            echo "error: manage-signing-branch requires expected-head-oid (the throwaway branch is created at it)"
+            exit 1
+          fi
+        elif [ -z "${BRANCH}" ]; then
+          echo "error: branch is required unless manage-signing-branch is 'true'"
+          exit 1
+        fi
+    - name: create-signing-branch
+      if: ${{ inputs.manage-signing-branch == 'true' }}
+      id: signing-branch
+      shell: bash
+      env:
+        RUN_ID: ${{ github.run_id }}
+        RUN_ATTEMPT: ${{ github.run_attempt }}
+        PARENT: ${{ inputs.expected-head-oid }}
+        PREFIX: ${{ inputs.signing-branch-prefix }}
+      run: |
+        set -euo pipefail
+        # createCommitOnBranch commits onto (and moves) an existing branch. Give each invocation
+        # its own throwaway branch, including invocations in the same workflow run/attempt.
+        nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+        signing_branch="${PREFIX}/${RUN_ID}-${RUN_ATTEMPT}-${nonce}"
+        signing_ref="refs/heads/${signing_branch}"
+        # An empty expected OID makes this a create-only push. Do not claim an existing ref even
+        # if it already points at PARENT (Git reports that no-op as a successful push).
+        push_result="$(git push --porcelain --force-with-lease="${signing_ref}:" \
+          origin "${PARENT}:${signing_ref}")"
+        printf '%s\n' "${push_result}"
+        created=false
+        while IFS=$'\t' read -r status refspec summary; do
+          if [ "${status}" = '*' ] && [ "${refspec}" = "${PARENT}:${signing_ref}" ]; then
+            created=true
+          fi
+        done <<< "${push_result}"
+        if [ "${created}" != true ]; then
+          echo "error: signing-branch was not newly created"
+          exit 1
+        fi
+        echo "expected-oid=${PARENT}" >> "${GITHUB_OUTPUT}"
+        echo "name=${signing_branch}" >> "${GITHUB_OUTPUT}"
     - name: signed-commit
       id: commit
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
         REPOSITORY: ${{ inputs.repository }}
-        BRANCH: ${{ inputs.branch }}
+        BRANCH: ${{ inputs.branch || steps.signing-branch.outputs.name }}
         MESSAGE: ${{ inputs.message }}
         EXPECTED_HEAD_OID: ${{ inputs.expected-head-oid }}
         SOURCE_COMMIT: ${{ inputs.source-commit }}
@@ -102,3 +188,34 @@ runs:
           args+=(--allow-empty)
         fi
         python3 "${GITHUB_ACTION_PATH}/signed_commit.py" "${args[@]}"
+    - name: fetch-and-reset
+      if: ${{ inputs.fetch-signed-commit == 'true' }}
+      shell: bash
+      env:
+        SIGNED_OID: ${{ steps.commit.outputs.commit-sha }}
+      run: |
+        set -euo pipefail
+        test -n "${SIGNED_OID}"
+        # the signed commit was authored server-side and lives only on the remote - fetch it, then
+        # make it local HEAD so later local steps (capture-commit, tag/branch push) use the SIGNED
+        # commit rather than the unsigned local one.
+        git fetch --no-tags origin "${SIGNED_OID}"
+        git reset --hard "${SIGNED_OID}"
+    - name: cleanup-signing-branch
+      if: ${{ always() && inputs.manage-signing-branch == 'true' && steps.signing-branch.outputs.name != '' }}
+      shell: bash
+      env:
+        SIGNING_BRANCH: ${{ steps.signing-branch.outputs.name }}
+        EXPECTED_OID: ${{ steps.commit.outputs.commit-sha || steps.signing-branch.outputs.expected-oid }}
+      run: |
+        # Remove only the ref we created, at either the known signed commit or its initial OID
+        # if signing failed. Never infer ownership from the current remote-tracking branch.
+        set +e
+        if [ -z "${SIGNING_BRANCH}" ] || [ -z "${EXPECTED_OID}" ]; then
+          echo "warning: signing-branch ownership is unknown - skipping cleanup"
+          exit 0
+        fi
+        signing_ref="refs/heads/${SIGNING_BRANCH}"
+        git push --force-with-lease="${signing_ref}:${EXPECTED_OID}" origin ":${signing_ref}" \
+          && echo "deleted signing-branch ${SIGNING_BRANCH}" \
+          || echo "warning: could not delete signing-branch (may have moved or already be gone)"
