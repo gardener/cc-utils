@@ -357,45 +357,17 @@ runs:
         fi
         echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
         echo "source-commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
-    - name: create-release-signing-branch
-      if: ${{ steps.reuse.outputs.digest == '' }}
-      id: signing-branch
-      shell: bash
-      env:
-        RUN_ID: ${{ github.run_id }}
-        RUN_ATTEMPT: ${{ github.run_attempt }}
-        PARENT: ${{ steps.release-parent.outputs.parent }}
-      run: |
-        set -euo pipefail
-        # createCommitOnBranch commits onto (and moves) an existing branch. Give each invocation
-        # its own throwaway branch, including invocations in the same workflow run/attempt.
-        nonce="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
-        signing_branch="release-signing/${RUN_ID}-${RUN_ATTEMPT}-${nonce}"
-        signing_ref="refs/heads/${signing_branch}"
-        # An empty expected OID makes this a create-only push. Do not claim an existing ref even
-        # if it already points at PARENT (Git reports that no-op as a successful push).
-        push_result="$(git push --porcelain --force-with-lease="${signing_ref}:" \
-          origin "${PARENT}:${signing_ref}")"
-        printf '%s\n' "${push_result}"
-        created=false
-        while IFS=$'\t' read -r status refspec summary; do
-          if [ "${status}" = '*' ] && [ "${refspec}" = "${PARENT}:${signing_ref}" ]; then
-            created=true
-          fi
-        done <<< "${push_result}"
-        if [ "${created}" != true ]; then
-          echo "error: signing-branch was not newly created"
-          exit 1
-        fi
-        echo "expected-oid=${PARENT}" >> "${GITHUB_OUTPUT}"
-        echo "name=${signing_branch}" >> "${GITHUB_OUTPUT}"
     - name: sign-release-commit
       if: ${{ steps.reuse.outputs.digest == '' }}
       id: sign-release-commit
       uses: gardener/cc-utils/.github/actions/signed-commit@master
       with:
         token: ${{ inputs.git-push-token || inputs.github-token }}
-        branch: ${{ steps.signing-branch.outputs.name }}
+        # let the action own a throwaway signing-branch; it also fetches+resets HEAD onto the signed
+        # commit so the later tag-push / release-commit-push use it.
+        manage-signing-branch: 'true'
+        signing-branch-prefix: release-signing
+        fetch-signed-commit: 'true'
         expected-head-oid: ${{ steps.release-parent.outputs.parent }}
         source-commit: ${{ steps.release-parent.outputs.source-commit }}
         message: ${{ steps.release-commit-message.outputs.message }}
@@ -410,11 +382,12 @@ runs:
       run: |
         set -euo pipefail
         test -n "${SIGNED_OID}"
-        # make the signed commit local HEAD so the later tag-push / release-commit-push use it
-        if [ -z "${REUSED_OID}" ]; then
+        # a freshly-signed commit was already fetched + reset onto HEAD inside the signing action; a
+        # reused digest (retry-path) was never fetched here, so fetch + reset onto it now.
+        if [ -n "${REUSED_OID}" ]; then
           git fetch --no-tags origin "${SIGNED_OID}"
+          git reset --hard "${SIGNED_OID}"
         fi
-        git reset --hard "${SIGNED_OID}"
         echo "digest=${SIGNED_OID}" >> "${GITHUB_OUTPUT}"
     - name: preprocess
       id: preprocess
@@ -957,22 +930,3 @@ runs:
         expected-head-oid: ${{ steps.push-bump-commit.outputs.branch-tip }}
         source-commit: ${{ steps.push-bump-commit.outputs.source-commit }}
         message: ${{ steps.push-bump-commit.outputs.message }}
-
-    - name: cleanup-release-signing-branch
-      if: ${{ always() && steps.signing-branch.outputs.name != '' }}
-      shell: bash
-      env:
-        SIGNING_BRANCH: ${{ steps.signing-branch.outputs.name }}
-        EXPECTED_OID: ${{ steps.sign-release-commit.outputs.commit-sha || steps.signing-branch.outputs.expected-oid }}
-      run: |
-        # Remove only the ref we created, at either the known signed commit or its initial OID
-        # if signing failed. Never infer ownership from the current remote-tracking branch.
-        set +e
-        if [ -z "${SIGNING_BRANCH}" ] || [ -z "${EXPECTED_OID}" ]; then
-          echo "warning: signing-branch ownership is unknown - skipping cleanup"
-          exit 0
-        fi
-        signing_ref="refs/heads/${SIGNING_BRANCH}"
-        git push --force-with-lease="${signing_ref}:${EXPECTED_OID}" origin ":${signing_ref}" \
-          && echo "deleted signing-branch ${SIGNING_BRANCH}" \
-          || echo "warning: could not delete signing-branch (may have moved or already be gone)"

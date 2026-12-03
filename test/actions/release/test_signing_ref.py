@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 
-ACTION_PATH = pathlib.Path(__file__).resolve().parents[3] / '.github/actions/release'
+ACTION_PATH = pathlib.Path(__file__).resolve().parents[3] / '.github/actions/signed-commit'
 STEPS = {
     step['name']: step
     for step in yaml.safe_load((ACTION_PATH / 'action.yaml').read_text())['runs']['steps']
@@ -77,8 +77,9 @@ class SigningRefRepository:
         context = {
             'github.run_id': '1234',
             'github.run_attempt': '1',
-            'steps.release-parent.outputs.parent': self.parent,
-            'steps.sign-release-commit.outputs.commit-sha': signed_oid,
+            'inputs.expected-head-oid': self.parent,
+            'inputs.signing-branch-prefix': 'release-signing',
+            'steps.commit.outputs.commit-sha': signed_oid,
             **{
                 f'steps.signing-branch.outputs.{key}': value
                 for key, value in outputs.items()
@@ -111,14 +112,14 @@ class SigningRefRepository:
         return result, output
 
     def create(self):
-        return self.run_step('create-release-signing-branch')
+        return self.run_step('create-signing-branch')
 
     def cleanup(self, outputs, signed_oid=''):
         # This is the composite action's always() guard.
         if not outputs.get('name'):
             return
         result, _ = self.run_step(
-            'cleanup-release-signing-branch',
+            'cleanup-signing-branch',
             outputs=outputs,
             signed_oid=signed_oid,
         )

@@ -693,3 +693,77 @@ def test_release_bump_amend_excludes_unrelated_staged_files(repo, tmp_path):
     )
     assert _git(repo, 'ls-tree', '-r', '--name-only', 'HEAD') == 'VERSION'
     assert _git(repo, 'diff', '--cached', '--name-only') == 'unrelated'
+
+
+def _signed_commit_step(name):
+    return next(
+        s for s in _action('signed-commit')['runs']['steps'] if s.get('name') == name
+    )
+
+
+def _run_bash(repo, step, output, **env):
+    '''run a step's bash `run:` script, returning the CompletedProcess (does not raise on error).'''
+    return subprocess.run(
+        ('bash', '-c', step['run']), cwd=repo, capture_output=True, text=True,
+        env=dict(os.environ, GITHUB_OUTPUT=str(output), **env),
+    )
+
+
+@pytest.mark.parametrize('branch,manage,expected_head_oid', [
+    ('master', 'false', ''),      # existing-branch mode
+    ('', 'true', 'p'),            # managed-branch mode
+])
+def test_validate_inputs_accepts_valid_combinations(
+    repo, tmp_path, branch, manage, expected_head_oid,
+):
+    step = _signed_commit_step('validate-inputs')
+    result = _run_bash(
+        repo, step, tmp_path / '.git' / 'validate-output',
+        BRANCH=branch, MANAGE=manage, EXPECTED_HEAD_OID=expected_head_oid,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('branch,manage,expected_head_oid,reason', [
+    ('', 'false', '', 'branch is required'),
+    ('master', 'true', 'p', 'must not be combined with an explicit branch'),
+    ('', 'true', '', 'requires expected-head-oid'),
+])
+def test_validate_inputs_rejects_invalid_combinations(
+    repo, tmp_path, branch, manage, expected_head_oid, reason,
+):
+    step = _signed_commit_step('validate-inputs')
+    result = _run_bash(
+        repo, step, tmp_path / '.git' / 'validate-output',
+        BRANCH=branch, MANAGE=manage, EXPECTED_HEAD_OID=expected_head_oid,
+    )
+    assert result.returncode != 0
+    assert reason in result.stdout
+
+
+def test_create_and_cleanup_gate_on_manage_signing_branch():
+    # the throwaway-branch lifecycle steps only run when manage-signing-branch is 'true'.
+    create = _signed_commit_step('create-signing-branch')
+    cleanup = _signed_commit_step('cleanup-signing-branch')
+    assert create['if'] == "${{ inputs.manage-signing-branch == 'true' }}"
+    assert cleanup['if'] == (
+        "${{ always() && inputs.manage-signing-branch == 'true' "
+        "&& steps.signing-branch.outputs.name != '' }}"
+    )
+    # cleanup deletes the ref at the signed commit, falling back to the branch's initial oid.
+    assert cleanup['env']['EXPECTED_OID'] == (
+        "${{ steps.commit.outputs.commit-sha || steps.signing-branch.outputs.expected-oid }}"
+    )
+
+
+def test_signed_commit_branch_falls_back_to_managed_branch():
+    # the mutation commits onto an explicit branch, or the throwaway one created by the action.
+    commit = _signed_commit_step('signed-commit')
+    assert commit['env']['BRANCH'] == (
+        '${{ inputs.branch || steps.signing-branch.outputs.name }}'
+    )
+
+
+def test_fetch_and_reset_gates_on_fetch_signed_commit():
+    fetch = _signed_commit_step('fetch-and-reset')
+    assert fetch['if'] == "${{ inputs.fetch-signed-commit == 'true' }}"

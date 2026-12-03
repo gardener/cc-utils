@@ -143,7 +143,7 @@ class ReleaseRun:
     names = {
         'write-component-descriptor-from-input', 'read-release-tag',
         'reuse-existing-release-commit', 'resolve-reuse-digest', 'read-release-commit-message',
-        'capture-release-commit-for-signing', 'create-release-signing-branch',
+        'capture-release-commit-for-signing',
         'sign-release-commit', 'save-release-commit-digest', 'preprocess',
         'patch-descriptor-main-source-commit', 'publish OCM Component-Descriptor', 'push tag-ref',
     }
@@ -207,20 +207,29 @@ class ReleaseRun:
             if 'if' in step and not self.expression(step['if']):
                 continue
             if name == 'sign-release-commit':
-                # Model only the GitHub mutation: sign the immutable source on the given branch.
+                # The step is now a single `uses: signed-commit` that internally creates a throwaway
+                # signing-branch, signs the immutable source onto it, fetches+resets HEAD onto the
+                # signed commit, then deletes the branch. Model that whole unit: sign, publish the
+                # object (no lingering ref - the net effect of create-then-delete), reset onto it.
                 state.sign_calls += 1
                 parent = self.render(step['with']['expected-head-oid'])
                 source = self.render(step['with']['source-commit'])
-                branch = self.render(step['with']['branch'])
                 assert source == state.unsigned
                 assert git(state.repo, 'rev-parse', f'{source}~1') == parent
-                assert git(state.remote, 'rev-parse', f'refs/heads/{branch}') == parent
                 oid = make_commit(
                     state, tree=git(state.repo, 'rev-parse', f'{source}^{{tree}}'),
                     parents=[parent],
                     message=f'new signed commit {state.sign_calls}',
                 )
-                git(state.repo, 'push', '-q', 'origin', f'{oid}:refs/heads/{branch}')
+                # the action creates a throwaway release-signing/* branch, signs onto it, then
+                # deletes it. Reproduce that net effect: push the object via a signing ref, fetch it
+                # locally, then delete the ref - so the object is reachable but no branch lingers.
+                signing_ref = f'refs/heads/release-signing/{state.sign_calls}'
+                git(state.repo, 'push', '-q', 'origin', f'{oid}:{signing_ref}')
+                # fetch-signed-commit: 'true' -> action resets local HEAD onto the signed commit.
+                git(state.repo, 'fetch', '--no-tags', 'origin', oid)
+                git(state.repo, 'reset', '--hard', oid)
+                git(state.repo, 'push', '-q', 'origin', f':{signing_ref}')
                 self.outputs[step['id']] = {'commit-sha': oid}
                 continue
             if name == 'publish OCM Component-Descriptor':
@@ -283,10 +292,6 @@ def test_first_release_then_retry_keeps_published_digest(release):
     assert git(release.remote, 'rev-parse', TAG) == first.digest
     # Emulate a fresh release job checking out the original imported commit.
     git(release.repo, 'reset', '--hard', release.unsigned)
-    git(
-        release.remote, 'update-ref', '-d',
-        f'refs/heads/{first.outputs["signing-branch"]["name"]}', first.digest,
-    )
     retry = ReleaseRun(release).run()
     assert retry.failed_step is None, retry.error
     assert release.sign_calls == 1
