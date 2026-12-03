@@ -8,11 +8,6 @@ on:
         default: master
         description: |
           Ref (branch name or commit digest) to read from. Defaults to `master`.
-      target-branch:
-        type: string
-        default: preview
-        description: |
-          Branch to push pinned commits to. Will be force-pushed. Defaults to `preview`.
   workflow_call:
     inputs:
       own-ref:
@@ -20,11 +15,6 @@ on:
         default: master
         description: |
           Ref (branch name or commit digest) to read from. Defaults to `master`.
-      target-branch:
-        type: string
-        default: v1
-        description: |
-          Branch to push pinned commits to. Will be force-pushed. Defaults to `v1`.
       own-org:
         type: string
         default: ''
@@ -48,8 +38,8 @@ on:
       # declaration is the bridge across the workflow_call boundary.
       pin-tip:
         description: |
-          The pinned chain tip the target branch was moved to (the transitively-frozen snapshot a
-          consumer may tag immutably). Empty on a no-op run (nothing needed rewriting).
+          The pinned chain tip (the transitively-frozen snapshot the release pipeline tags as the
+          immutable release). Empty on a no-op run (nothing needed rewriting).
         value: ${{ jobs.pin.outputs.pin-tip }}
 
 jobs:
@@ -87,7 +77,7 @@ jobs:
     needs: build-bundle
     runs-on: ${{ vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
     permissions:
-      contents: write  # required to push the target branch and preservation refs
+      contents: write  # required to author signed pinning-commits and push the signing-branch
       id-token: write  # required for OIDC federated token exchange
     outputs:
       pin-tip: ${{ steps.pin.outputs.pin-tip }}  # transitively-frozen tip; empty on a no-op run
@@ -120,7 +110,6 @@ jobs:
         uses: gardener/cc-utils/.github/actions/pin-actions-and-workflows@master
         with:
           own-ref: ${{ inputs.own-ref }}
-          target-branch: ${{ inputs.target-branch }}
           own-org: ${{ inputs.own-org }}
           own-repo: ${{ inputs.own-repo }}
           release-commit-objects-artefact: ${{ inputs.release-commit-objects-artefact }}

@@ -22,8 +22,9 @@ Design decisions:
     SHAs (full or abbreviated) are considered pinned; stale SHAs return False
   - own-org and own-repo default to values derived from the origin remote URL,
     so callers typically do not need to specify them explicitly
-  - Pinned commits are pushed to a separate target branch (default: v1) via
-    force-push
+  - Pinning commits are authored server-side via createCommitOnBranch on a
+    throwaway signing-branch; the action returns the chain tip (`pin-tip`), which
+    the release pipeline tags as the immutable GitHub-release tag
   - pin.py has a CLI for local testing (--verbose)
 LLM-CONTEXT-END -->
 
@@ -39,31 +40,35 @@ Splitting each action into its own repository (the conventional solution) is
 impractical at scale — it would produce a large number of repositories and
 significantly increase maintenance overhead.
 
-This action solves the problem by generating a snapshot of the repository on a
-separate target branch (default: `v1`), where all cross-references between actions
-and workflows are pinned by commit digest. Consumers can reference:
+This action solves the problem by generating a snapshot of the repository as a chain
+of GitHub-signed commits, where all cross-references between actions and workflows are
+pinned by commit digest. The chain tip is a fully self-consistent, transitively-pinned
+snapshot of the action/workflow tree. The release pipeline publishes that tip as the
+immutable GitHub-release tag, so consumers can reference:
 
-- `@v1` — a rolling pointer to the latest pinned snapshot, equivalent in
-  convenience to `@master` but with consistent transitive pinning
+- `@<release-tag>` — the immutable release tag pointing at the pinned chain tip
 - `@<commit-digest>` — a fully immutable reference; the entire transitive closure
   of actions and workflows is frozen at that digest
 
 ## How it works
 
-After every push to the own branch (`master`), the
-[`pin-actions-and-workflows` workflow](../../../.github/workflows/pin-actions-and-workflows.yaml)
-runs `pin.py`, which:
+The release pipeline runs `pin.py`, which:
 
 1. Builds the dependency graph of all actions and workflows in the repository.
 2. Processes files in topological order (leaves first), so that when a file is
    rewritten, all files it references have already been assigned a pinned digest.
-3. For each file whose cross-references need rewriting, creates a minimal commit
-   containing only that file's change.
-4. Force-pushes the resulting commit chain to the target branch (`v1`).
+3. For each file whose cross-references need rewriting, creates a minimal signed commit
+   containing only that file's change, via createCommitOnBranch on a throwaway
+   signing-branch.
+4. Returns the resulting chain tip (`pin-tip`), which the release pipeline tags as the
+   immutable GitHub-release tag.
 
 ## Usage
 
-### As a caller workflow (triggering on push to master)
+This action is driven by the release pipeline and typically is not invoked directly.
+A downstream job consumes its `pin-tip` output to tag the transitively-pinned snapshot.
+
+### As a caller workflow
 
 ```yaml
 jobs:
@@ -72,6 +77,7 @@ jobs:
     secrets: inherit
     permissions:
       contents: write
+      id-token: write
 ```
 
 `own-org` and `own-repo` default to the calling repository's organisation and name
@@ -81,10 +87,12 @@ and typically do not need to be specified.
 
 ```yaml
 - uses: gardener/cc-utils/.github/actions/pin-actions-and-workflows@master
+  id: pin
   with:
-    target-branch: v1      # default
-    own-branch: master     # default
+    own-ref: master       # default
+    token: ${{ github.token }}
     # own-org and own-repo derived from origin remote by default
+# the transitively-pinned snapshot is exposed as ${{ steps.pin.outputs.pin-tip }}
 ```
 
 ### Local testing
@@ -101,14 +109,21 @@ pip install gitpython ruamel.yaml
 
 | Input | Default | Description |
 |---|---|---|
-| `own-branch` | `master` | Branch to read from |
-| `target-branch` | `v1` | Branch to push pinned commits to (force-pushed) |
+| `own-ref` | `master` | Ref (branch name or commit digest) to read from |
 | `own-org` | *(from remote)* | GitHub organisation (e.g. `gardener`) |
 | `own-repo` | *(from remote)* | GitHub repository name (e.g. `cc-utils`) |
 | `git-user-name` | `github-actions[bot]` | Author name for pinning commits |
 | `git-user-email` | `github-actions[bot]@...` | Author email for pinning commits |
+| `token` | *(required)* | Token granting `contents: write`, used to author the signed commits |
+
+## Output
+
+| Output | Description |
+|---|---|
+| `pin-tip` | The transitively-pinned chain tip. Empty on a no-op run (nothing needed rewriting). The release pipeline tags this commit as the immutable GitHub-release tag. |
 
 ## Backwards compatibility
 
 Existing consumers referencing `@master` are unaffected — `master` continues to
-work as before. Migration to `@v1` or a specific commit digest is purely opt-in.
+work as before. Migration to the immutable release tag or a specific commit digest
+is purely opt-in.
