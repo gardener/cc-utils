@@ -177,3 +177,59 @@ def test_open_prs_not_included_in_release_notes(github_access, component):
     cached_prs = cached_docs[0]['meta']['data']['prs']
     assert 100 in cached_prs, 'merged PR should be in cached metadata'
     assert 101 not in cached_prs, 'open PR must not be in cached metadata'
+
+
+def _iter_old_resource_notes(media_type: str, payload: bytes):
+    '''Drive iter_parsed_release_notes on the old ('release-notes') resource path
+    with a mocked blob payload.'''
+    import release_notes.ocm as rno
+
+    access = mock.MagicMock()
+    access.type = ocm.AccessType.LOCAL_BLOB
+    access.mediaType = media_type
+    access.globalAccess = None
+    access.localReference = 'sha256:deadbeef'
+
+    resource = mock.MagicMock()
+    resource.name = rno.release_notes_resource_name_old
+    resource.access = access
+
+    repo = mock.MagicMock()
+    repo.component_oci_ref.return_value = 'registry/x/y:v1'
+
+    component = mock.MagicMock()
+    component.name = 'github.com/x/y'
+    component.version = 'v1'
+    component.current_ocm_repo = repo
+
+    oci_client = mock.MagicMock()
+    oci_client.blob.return_value = mock.MagicMock(content=payload)
+
+    return list(rno.iter_parsed_release_notes(
+        component=component,
+        resource=resource,
+        oci_client=oci_client,
+    ))
+
+
+def test_old_resource_gzipped_payload_despite_plain_media_type():
+    # observed for gardener-extension-provider-gdc: artefact type application/gzip
+    # while access.mediaType says application/data — payload IS gzipped
+    import gzip
+    payload = gzip.compress(b'# release notes\n- fix: something\n')
+    docs = _iter_old_resource_notes('application/data', payload)
+    assert len(docs) == 1
+    assert docs[0].release_notes[0].contents == '# release notes\n- fix: something\n'
+
+
+def test_old_resource_plain_payload():
+    docs = _iter_old_resource_notes('text/markdown', b'plain text notes')
+    assert len(docs) == 1
+    assert docs[0].release_notes[0].contents == 'plain text notes'
+
+
+def test_old_resource_gzipped_payload_declared_gzip():
+    import gzip
+    payload = gzip.compress(b'declared-gzip notes')
+    docs = _iter_old_resource_notes('application/gzip', payload)
+    assert docs[0].release_notes[0].contents == 'declared-gzip notes'
