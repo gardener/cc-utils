@@ -1,0 +1,129 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: [
+    // Enable Renovate's recommended defaults, including the dependency dashboard.
+    'config:recommended',
+    // Gardener's shared baseline pins ordinary GitHub Actions to commit SHAs.
+    'github>gardener/ci-infra//config/renovate/recommended.json5',
+    // Use ordinary commit messages rather than conventional-commit prefixes.
+    ':semanticCommitsDisabled',
+  ],
+  labels: ['kind/enhancement'],
+  prFooter: '**Release note**:\n```other dependency\nNONE\n```',
+  automerge: false,
+  enabledManagers: [
+    'github-actions',
+    'pip_requirements',
+    'dockerfile',
+    'custom.regex',
+  ],
+  customManagers: [
+    {
+      description: 'Track upload-artifact action SHAs stored in shell variables.',
+      customType: 'regex',
+      managerFilePatterns: [
+        '/^\\.github/actions/upload-artifact/action\\.yaml$/',
+      ],
+      matchStrings: [
+        "(?<depType>then|else)\\s+version='(?<currentDigest>[a-f0-9]{40})' # (?<currentValue>v\\d+(?:\\.\\d+)*)",
+      ],
+      depNameTemplate: 'actions/upload-artifact',
+      // GitHub tags provide both the action version and its commit SHA.
+      datasourceTemplate: 'github-tags',
+      versioningTemplate: 'loose',
+    },
+    {
+      description: 'Track download-artifact action SHAs stored in shell variables.',
+      customType: 'regex',
+      managerFilePatterns: [
+        '/^\\.github/actions/download-artifact/action\\.yaml$/',
+      ],
+      matchStrings: [
+        "(?<depType>then|else)\\s+version='(?<currentDigest>[a-f0-9]{40})' # (?<currentValue>v\\d+(?:\\.\\d+)*)",
+      ],
+      depNameTemplate: 'actions/download-artifact',
+      datasourceTemplate: 'github-tags',
+      versioningTemplate: 'loose',
+    },
+    {
+      description: 'Update the default cbomkit-theia scanner version from its OCI image tags.',
+      customType: 'regex',
+      managerFilePatterns: [
+        '/^\\.github/actions/install-cbomkit-theia/action\\.yaml$/',
+      ],
+      matchStrings: ['default: (?<currentValue>\\d+\\.\\d+\\.\\d+)'],
+      depNameTemplate: 'ghcr.io/cbomkit/cbomkit-theia',
+      datasourceTemplate: 'docker',
+    },
+  ],
+  packageRules: [
+    {
+      description: 'Leave self-references to the release-time pin-actions-and-workflows workflow.',
+      matchManagers: ['github-actions'],
+      matchPackageNames: ['gardener/cc-utils', 'gardener/cc-utils/**'],
+      enabled: false,
+    },
+    {
+      description: 'Do not independently update Python packages built and released from this repository.',
+      matchDatasources: ['pypi'],
+      matchPackageNames: [
+        'gardener-oci',
+        'gardener-ocm',
+        'gardener-gha-libs',
+        'gardener-cicd-libs',
+      ],
+      enabled: false,
+    },
+    {
+      description: 'Pin Dockerfile base images to immutable digests and keep those digests updated.',
+      matchManagers: ['dockerfile'],
+      pinDigests: true,
+    },
+    {
+      description: 'Keep artifact-wrapper action references SHA-pinned; the shared helper does not cover their custom dependency types.',
+      matchDatasources: ['github-tags'],
+      matchPackageNames: ['actions/**'],
+      matchManagers: ['custom.regex'],
+      pinDigests: true,
+    },
+    {
+      description: 'Keep artifact-wrapper GitHub Enterprise fallbacks on v3 for compatibility.',
+      matchManagers: ['custom.regex'],
+      matchDatasources: ['github-tags'],
+      // The regex captures shell keywords as dependency types:
+      // "then" selects github.com; "else" selects GitHub Enterprise.
+      matchDepTypes: ['else'],
+      allowedVersions: '/^v3(?:\\.|$)/',
+    },
+    {
+      description: 'Group non-major updates to ordinary GitHub Actions into one PR.',
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pin', 'pinDigest'],
+      groupName: 'GitHub Actions non-major updates',
+    },
+    {
+      description: 'Group minor and patch updates to versioned Python requirements into one PR.',
+      matchManagers: ['pip_requirements'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'Python non-major updates',
+    },
+    {
+      description: 'Update upload-artifact references and wrapper pins together.',
+      matchManagers: ['github-actions', 'custom.regex'],
+      matchPackageNames: ['actions/upload-artifact'],
+      groupName: 'upload-artifact',
+      // Override the artifact group slug inherited from config:recommended.
+      groupSlug: 'upload-artifact',
+      // Combine public major upgrades with compatible GHE v3 updates.
+      separateMajorMinor: false,
+    },
+    {
+      description: 'Update download-artifact references and wrapper pins together.',
+      matchManagers: ['github-actions', 'custom.regex'],
+      matchPackageNames: ['actions/download-artifact'],
+      groupName: 'download-artifact',
+      groupSlug: 'download-artifact',
+      separateMajorMinor: false,
+    },
+  ],
+}
