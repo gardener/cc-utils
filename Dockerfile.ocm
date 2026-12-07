@@ -1,4 +1,4 @@
-FROM cgr.dev/chainguard/wolfi-base
+FROM cgr.dev/chainguard/wolfi-base@sha256:cc7d4006ee760d035bbfb8475cabbed324d2ee400bfce8972742a318608d31fd
 
 RUN --mount=type=bind,source=.,target=/src,rw \
     apk add --no-cache \
