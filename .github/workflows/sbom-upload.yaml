@@ -7,8 +7,8 @@ name: Upload SBOMs to GCS
 # endpoint (needed by the oidc-gcp-token-exchange action for the dual-token auth).
 #
 # GCS path layout:
-#   gs://<gcs-bucket>/<ocm-version>/sbom/<component>:<version>_<resource>:<version>.sbom.<fmt>
-#   └─── bucket ────┘└─ run-key ─┘└─ category ──┘└──────────── filename ──────────────────┘
+#   gs://<gcs-bucket>/<ocm-version>/sbom/sbom-<component>:<version>_<resource>:<version>.<fmt>.json
+#   └─── bucket ────┘└─ run-key ─┘└─ category ──┘└─ filename (sbom- prefix, .json suffix) ──┘
 #
 # Caller example:
 #
