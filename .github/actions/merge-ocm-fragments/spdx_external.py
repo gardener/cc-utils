@@ -61,6 +61,7 @@ import oci.auth as oa
 import oci.client as oc
 import oci.model as om
 import sbom.cbom as scbom
+import sbom.cbomenrich as scbe
 import sbom.oci as osbom
 import ocm
 
@@ -457,7 +458,7 @@ def _scan_image(
                 with open(spdx_path, 'rb') as f:
                     cached['spdx-2.3'] = f.read()
                 with open(cdx_path, 'rb') as f:
-                    cached['cyclonedx-1.6'] = f.read()
+                    cached['cyclonedx-1.6'] = scbe.add_go_module_hashes(f.read())
             except Exception as e:
                 logger.warning(f'{resource_name!r}: syft failed: {e}')
                 return None

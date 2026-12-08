@@ -605,6 +605,7 @@ def scan_image(
         _fr, _ = _oci_file_reader(image_ref, oci_client)
         if _fr is not None:
             cdx_bytes = scbe.enrich_sbom(cdx_bytes, _fr)
+        cdx_bytes = scbe.add_go_module_hashes(cdx_bytes)
 
         _run_cbomkit_theia(
             image_ref=str(image_ref),
@@ -1049,7 +1050,7 @@ def scan_s3_resource(
         with open(spdx_path, 'rb') as f:
             spdx_bytes = f.read()
         with open(cdx_path, 'rb') as f:
-            cdx_bytes = f.read()
+            cdx_bytes = scbe.add_go_module_hashes(f.read())
 
         _run_cbomkit_theia(
             image_ref=blob_path,  # cbomkit-theia accepts local paths too
