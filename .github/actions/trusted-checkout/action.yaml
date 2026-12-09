@@ -267,7 +267,8 @@ runs:
         TRUSTED_LABEL: ${{ inputs.trusted-label || 'ok-to-test' }}
         EVENT_ACTION: ${{ github.event.action }}
         EVENT_LABEL: ${{ github.event.label.name }}
-        HEAD_REPO_FULL_NAME: ${{ github.event.pull_request.head.repo.full_name }}
+        BASE_REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.number }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPO_PATH: ${{ inputs.path }}
         HEAD_REF: ${{ github.head_ref }}
@@ -306,8 +307,9 @@ runs:
           exit(0)
 
         # allowed to checkout
-        repository = os.environ['HEAD_REPO_FULL_NAME']
-        remote = f'{os.environ["GITHUB_SERVER_URL"]}/{repository}'
+        base_repo = os.environ['BASE_REPO']
+        pr_number = os.environ['PR_NUMBER']
+        remote = f'{os.environ["GITHUB_SERVER_URL"]}/{base_repo}'
         summary = ''
 
         repo_path = os.environ['REPO_PATH']
@@ -319,7 +321,7 @@ runs:
           (
             'git',
             '-C',  repo_path,
-            'fetch', remote, f'refs/heads/{head_ref}',
+            'fetch', remote, f'refs/pull/{pr_number}/head',
           ),
           check=True,
         )
