@@ -17,7 +17,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@7948cbac229cab97b700de0f42825534ea1b90a5
     - name: install-testrunner
       id: install
       shell: bash
