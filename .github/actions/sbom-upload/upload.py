@@ -49,10 +49,11 @@ def _filename(
         if k not in ('sbom-format', 'cbom-format', 'version')
     ]
     extra = ('-' + '-'.join(extra_vals)) if extra_vals else ''
+    # downstream consumers identify SBOM documents by name: sbom- prefix, .json/.xml suffix
     return (
-        f'{_mangle(component.name)}:{component.version}'
+        f'sbom-{_mangle(component.name)}:{component.version}'
         f'_{_mangle(resource.name)}:{resource.version}'
-        f'{extra}.sbom.{fmt_id}'
+        f'{extra}.{fmt_id}.json'
     )
 
 
@@ -408,7 +409,7 @@ def main() -> None:
         '''Return (skipped_count, [(node, mapping, fmt_id, blob), ...]).'''
         resource_prefix = (
             f'{gcs_prefix}/'
-            f'{_mangle(node.component.name)}:{node.component.version}'
+            f'sbom-{_mangle(node.component.name)}:{node.component.version}'
             f'_{_mangle(node.resource.name)}:{node.resource.version}'
         )
         already = [b for b in existing_blobs if b.startswith(resource_prefix)]

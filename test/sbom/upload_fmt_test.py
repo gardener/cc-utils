@@ -90,7 +90,8 @@ def test_filename_excludes_cbom_format_key():
     name = _filename(component, resource, 'cyclonedx-1.6+cbom')
     # cbom-format value should not appear as an extra suffix in the filename
     assert name.count('cyclonedx-1.6+cbom') == 1
-    assert name.endswith('.sbom.cyclonedx-1.6+cbom')
+    assert name.startswith('sbom-')
+    assert name.endswith('.cyclonedx-1.6+cbom.json')
 
 
 def test_filename_excludes_sbom_format_key():
@@ -105,5 +106,6 @@ def test_filename_excludes_sbom_format_key():
     )
     resource = _make_sbom_resource({'sbom-format': 'spdx-2.3', 'version': 'v1.0.0'})
     name = _filename(component, resource, 'spdx-2.3')
-    assert name.endswith('.sbom.spdx-2.3')
+    assert name.startswith('sbom-')
+    assert name.endswith('.spdx-2.3.json')
     assert name.count('spdx-2.3') == 1
