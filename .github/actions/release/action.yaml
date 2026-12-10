@@ -260,13 +260,13 @@ runs:
           exit 1
         fi
     - name: install-gardener-gha-libs
-      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@5e1b2d29b458957061b541733e270d48e4dbf3e5
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         token: ${{ inputs.git-push-token || inputs.github-token }}
     - name: download-component-descriptor-artifact
       if: ${{ inputs.component-descriptor-artifact != '' }}
-      uses: gardener/cc-utils/.github/actions/download-artifact@master
+      uses: gardener/cc-utils/.github/actions/download-artifact@5e1b2d29b458957061b541733e270d48e4dbf3e5
       with:
         name: ${{ inputs.component-descriptor-artifact }}
         path: /tmp/cd-artifact
@@ -297,13 +297,13 @@ runs:
         echo "tag-ref=${tag_ref}" >> "${GITHUB_OUTPUT}"
         echo "tag-name=${tag_name}" >> "${GITHUB_OUTPUT}"
     - name: import-release-commit
-      uses: gardener/cc-utils/.github/actions/import-commit@master
+      uses: gardener/cc-utils/.github/actions/import-commit@522c77ac9fa0f4583d66e1fd6226c3315b294833
       with:
         commit-objects-artefact: ${{ inputs.release-commit-objects-artefact }}
         commit-objects: ${{ inputs.release-commit-objects }}
         commit-digest: ${{ inputs.release-commit-digest }}
         after-import: rebase
-    - uses: gardener/cc-utils/.github/actions/setup-git-identity@master
+    - uses: gardener/cc-utils/.github/actions/setup-git-identity@5e1b2d29b458957061b541733e270d48e4dbf3e5
     # A retry must keep the already-published signed digest. Reject a conflicting/unsigned tag
     # before changing refs, signing another commit, or publishing/overwriting the descriptor.
     - name: reuse-existing-release-commit
@@ -360,7 +360,7 @@ runs:
     - name: sign-release-commit
       if: ${{ steps.reuse.outputs.digest == '' }}
       id: sign-release-commit
-      uses: gardener/cc-utils/.github/actions/signed-commit@master
+      uses: gardener/cc-utils/.github/actions/signed-commit@013a67f8c7dfef6f5e9a345c2156493341011e43
       with:
         token: ${{ inputs.git-push-token || inputs.github-token }}
         # let the action own a throwaway signing-branch; it also fetches+resets HEAD onto the signed
@@ -418,7 +418,7 @@ runs:
         fi
 
     - name: fetch-prepare-values
-      uses: gardener/cc-utils/.github/actions/download-artifact@master
+      uses: gardener/cc-utils/.github/actions/download-artifact@5e1b2d29b458957061b541733e270d48e4dbf3e5
       with:
         name: prepare-workflow-values
 
@@ -436,13 +436,13 @@ runs:
         echo "ocm-repositories=${ocm_repositories}" >> ${GITHUB_OUTPUT}
 
     - name: authenticate-against-oci-registry
-      uses: gardener/cc-utils/.github/actions/oci-auth@master
+      uses: gardener/cc-utils/.github/actions/oci-auth@a33504c097d9f7be355cd7f806c95e3dc130fba3
       with:
         oci-image-reference: ${{ steps.read-ocm-repositories.outputs.ocm-repositories }}
         gh-token: ${{ inputs.github-token }}
 
     - name: fetch-release-notes
-      uses: gardener/cc-utils/.github/actions/download-artifact@master
+      uses: gardener/cc-utils/.github/actions/download-artifact@5e1b2d29b458957061b541733e270d48e4dbf3e5
       with:
         name: release-notes
         path: /tmp
@@ -542,7 +542,7 @@ runs:
             stream=f,
           )
     - name: validate OCM Component-Descriptor
-      uses: gardener/cc-utils/.github/actions/ocm-validate@master
+      uses: gardener/cc-utils/.github/actions/ocm-validate@6f98fee68acf88e2dc5ec6f58f1d74074d8bdb5b
       with:
         component-descriptor-path: /tmp/component-descriptor.yaml
         on-validation-errors: ${{ inputs.on-validation-errors }}
@@ -608,7 +608,7 @@ runs:
         tar czf /tmp/component-descriptor.tar.gz -C/tmp component-descriptor.yaml
 
     - name: upload OCM Component-Descriptor as artifact
-      uses: gardener/cc-utils/.github/actions/upload-artifact@master
+      uses: gardener/cc-utils/.github/actions/upload-artifact@5e1b2d29b458957061b541733e270d48e4dbf3e5
       with:
         path: /tmp/component-descriptor.tar.gz
         name: component-descriptor
@@ -843,7 +843,7 @@ runs:
 
     - name: create-bump-commit
       id: bump
-      uses: gardener/cc-utils/.github/actions/version@master
+      uses: gardener/cc-utils/.github/actions/version@a64f37e464b5753dcf53871f240fe1de2e9a4318
       # must be kept in sync with version action called in release workflow (except "version-operation")
       with:
         versionfile: ${{ inputs.version-versionfile }}
@@ -923,7 +923,7 @@ runs:
         echo "source-commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
 
     - name: push-bump-commit-signed
-      uses: gardener/cc-utils/.github/actions/signed-commit@master
+      uses: gardener/cc-utils/.github/actions/signed-commit@013a67f8c7dfef6f5e9a345c2156493341011e43
       with:
         token: ${{ inputs.git-push-token || inputs.github-token }}
         branch: ${{ github.ref_name }}
