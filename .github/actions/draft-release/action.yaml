@@ -20,10 +20,10 @@ runs:
       shell: bash
       run: echo "::add-mask::${{ inputs.github-token }}"
     - name: install-gardener-gha-libs
-      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@5e1b2d29b458957061b541733e270d48e4dbf3e5
 
     - name: fetch-release-notes
-      uses: gardener/cc-utils/.github/actions/download-artifact@master
+      uses: gardener/cc-utils/.github/actions/download-artifact@5e1b2d29b458957061b541733e270d48e4dbf3e5
       with:
         name: release-notes
         path: /tmp
