@@ -21,9 +21,9 @@ runs:
       run: |
         set -eu
         if ${{ github.server_url == 'https://github.com' }}; then
-          version='b7c566a772e6b6bfb58ed0dc250532a479d7789f' # v6.0.0
+          version='cf430e030ddbb5b0abf93d22962f4752f3646cd9' # v7.0.2
         else
-          version='ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5' # v3.2.1
+          version='c6a366c94c3e0affe28c06c8df20a878f24da3cf' # v3.2.2
         fi
         echo "using  upload-artifact@${version}"
 
