@@ -122,7 +122,7 @@ runs:
       shell: bash
       run: echo "::add-mask::${{ inputs.gh-token }}"
     - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
-    - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+    - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
     - name: download-component-descriptor-artifact
       if: ${{ inputs.component-descriptor-artifact != '' }}
       uses: gardener/cc-utils/.github/actions/download-artifact@master
