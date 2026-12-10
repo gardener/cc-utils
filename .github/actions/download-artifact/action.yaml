@@ -29,9 +29,9 @@ runs:
       run: |
         set -eu
         if ${{ github.server_url == 'https://github.com' }}; then
-          version='37930b1c2abaa49bbe596cd826c3c89aef350131' # v7.0.0
+          version='9000827ccba6bdab643e8b6fd33ac0654aef8333' # v8.0.2
         else
-          version='9bc31d5ccc31df68ecc42ccf4149144866c47d8a' # v3.0.2
+          version='a9bc5e6ef2cb54c177f32aa5726adaa15e7e2d59' # v3.1.0
         fi
 
         mkdir -p ../download-artifact
