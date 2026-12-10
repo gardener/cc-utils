@@ -144,6 +144,8 @@ runs:
         version=$(CC_UTILS_ROOT="${cc_utils}" python3 "${{ github.action_path }}/normalise_version.py")
         cd "${cc_utils}"
         for setup_file in setup.gha.py setup.oci.py setup.ocm.py; do
+          # purge setuptools' build/ dir; otherwise its contents leak into subsequent wheels
+          rm -rf "${cc_utils}/build"
           run_quiet python3 "${cc_utils}/${setup_file}" bdist_wheel --dist-dir "${cc_utils}/dist"
         done
         run_quiet pip install --find-links "${cc_utils}/dist" \
