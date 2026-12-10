@@ -57,10 +57,16 @@ def iter_parsed_release_notes(
             digest=digest,
         )
 
-        if access.mediaType.endswith('/gzip'):
-            release_notes_bytes = zlib.decompress(release_notes_blob.content, wbits=31)
-        else:
-            release_notes_bytes = release_notes_blob.content
+        # mediaType declarations are unreliable in practice (e.g. artefact TYPE
+        # `application/gzip` while access.mediaType reads `application/data`).
+        # Sniff the gzip magic bytes instead of trusting the declaration.
+        release_notes_bytes = release_notes_blob.content
+        if release_notes_bytes[:2] == b'\x1f\x8b':
+            logger.info(
+                'release-notes blob of %s is gzip-compressed despite declared mediaType `%s`',
+                component.name, access.mediaType,
+            )
+            release_notes_bytes = zlib.decompress(release_notes_bytes, wbits=31)
 
         yield rnm.ReleaseNotesDoc(
             ocm=rnm.ReleaseNotesOcmRef(
