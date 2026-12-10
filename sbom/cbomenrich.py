@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 '''Enrich cbomkit-theia CBOMs with key-size information not extracted during scanning.'''
+import base64
 import gzip
 import io
 import json
@@ -611,6 +612,40 @@ def enrich_sbom(cdx_bytes, file_reader):
         ],
     })
     logger.info('SBOM enrichment: injected OS purl %s from /etc/os-release', purl)
+    return json.dumps(doc, ensure_ascii=False).encode()
+
+
+def add_go_module_hashes(cdx_bytes):
+    '''
+    Copy the go.sum `h1:` digest syft records as property `syft:metadata:h1Digest` into the
+    CycloneDX `hashes` of Go module components that carry none (syft does not emit them).
+
+    h1 is the base64-encoded SHA-256 the Go toolchain verifies module contents against; it
+    is emitted as hex SHA-256 (CycloneDX hash-content format). Other digest schemes are left
+    untouched.
+    '''
+    doc = json.loads(cdx_bytes)
+    added = 0
+    for component in doc.get('components') or ():
+        if component.get('hashes'):
+            continue
+        h1 = next(
+            (
+                p['value'] for p in component.get('properties') or ()
+                if p.get('name') == 'syft:metadata:h1Digest'
+            ),
+            '',
+        )
+        if not h1.startswith('h1:'):
+            continue
+        digest = base64.b64decode(h1[3:], validate=True)
+        if len(digest) != 32:
+            raise ValueError(f'unexpected h1 digest length for {component.get("purl")}: {h1}')
+        component['hashes'] = [{'alg': 'SHA-256', 'content': digest.hex()}]
+        added += 1
+    if not added:
+        return cdx_bytes
+    logger.info('SBOM enrichment: added h1-derived hashes to %d Go module(s)', added)
     return json.dumps(doc, ensure_ascii=False).encode()
 
 
