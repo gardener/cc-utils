@@ -136,10 +136,11 @@ def _patch_api(session):
     return unittest.mock.patch.object(sc.github, 'github_api', return_value=api)
 
 
-def _signed_commit_response(oid):
+def _signed_commit_response(oid, tree_oid='t'):
     return {
         'data': {'createCommitOnBranch': {'commit': {
             'oid': oid,
+            'tree': {'oid': tree_oid},
             'signature': {
                 'isValid': True,
                 'state': 'VALID',
@@ -326,6 +327,7 @@ def _http_response(status_code, response_json=None):
     status_code and a raise_for_status that raises HTTPError for >= 400 (as requests does).'''
     response = unittest.mock.Mock()
     response.status_code = status_code
+    response.ok = status_code < 400
     response.json.return_value = response_json or {}
 
     def raise_for_status():
@@ -386,14 +388,19 @@ def test_retries_on_connection_error_then_succeeds(monkeypatch):
 
 def test_exhausts_retries_on_persistent_gateway_status(monkeypatch):
     monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
-    session = _session_returning([_http_response(504) for _ in range(5)])
+    # branch head stays at expected_head_oid (unchanged) -> reconcile returns None every time, so
+    # the mutation exhausts all 5 attempts and the final 504 surfaces via raise_for_status().
+    session, counts = _query_aware_session(
+        mutation_responses=[_http_response(504) for _ in range(5)],
+        head_response=_branch_head_response('p', parent='nope', tree_oid='t'),
+    )
     with _patch_api(session):
         with pytest.raises(requests.exceptions.HTTPError, match='504'):
             sc.create_signed_commit(
                 token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
-                changes=[sc.FileChange(path='a', content=b'x')],
+                changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
             )
-    assert session.post.call_count == 5  # max_attempts, then final raise_for_status surfaces it
+    assert counts['mutation'] == 5  # max_attempts, then final raise_for_status surfaces it
 
 
 def test_non_retryable_http_status_is_not_retried(monkeypatch):
@@ -406,6 +413,144 @@ def test_non_retryable_http_status_is_not_retried(monkeypatch):
                 changes=[sc.FileChange(path='a', content=b'x')],
             )
     session.post.assert_called_once()
+
+
+# --- reconcile after a lost-response transient failure (the 504-then-STALE_DATA bug) ---
+
+def _branch_head_response(oid, parent, tree_oid, *, signed=True):
+    '''A 200-response for the _BRANCH_HEAD_QUERY describing the branch's current head-commit.'''
+    signature = {'isValid': True, 'state': 'VALID', 'wasSignedByGitHub': True} if signed else {
+        'isValid': False, 'state': 'UNSIGNED', 'wasSignedByGitHub': False,
+    }
+    return _http_response(200, {'data': {'repository': {'ref': {'target': {
+        'oid': oid,
+        'tree': {'oid': tree_oid},
+        'parents': {'nodes': [{'oid': parent}]},
+        'signature': signature,
+    }}}}})
+
+
+def _query_aware_session(*, mutation_responses, head_response):
+    '''A session whose .post dispatches by query: createCommitOnBranch calls consume
+    mutation_responses in turn (Exception entries are raised); branch-head queries return
+    head_response. Counts are tracked per kind.'''
+    session = unittest.mock.Mock()
+    mutations = iter(mutation_responses)
+    counts = {'mutation': 0, 'head': 0}
+
+    def post(url, json=None, **kwargs):
+        query = (json or {}).get('query', '')
+        if 'createCommitOnBranch' in query:
+            counts['mutation'] += 1
+            item = next(mutations)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        counts['head'] += 1
+        return head_response
+
+    session.post.side_effect = post
+    return session, counts
+
+
+def test_gateway_timeout_then_reconcile_finds_landed_commit(monkeypatch):
+    # 504 lost the response, but the branch was advanced server-side. The reconcile query must
+    # detect the landed commit and return its oid instead of retrying into STALE_DATA.
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session, counts = _query_aware_session(
+        mutation_responses=[_http_response(504)],
+        head_response=_branch_head_response('landed-oid', parent='p', tree_oid='t'),
+    )
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
+        )
+    assert oid == 'landed-oid'
+    assert counts['mutation'] == 1  # did NOT retry the mutation
+    assert counts['head'] == 1
+
+
+def test_stale_data_error_then_reconcile_finds_landed_commit(monkeypatch):
+    # the final response is a STALE_DATA GraphQL error (HTTP 200). The branch head already carries
+    # our commit, so we must return it rather than raising.
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    stale = _http_response(200, {'errors': [{
+        'type': 'STALE_DATA', 'message': 'Expected branch to point to "p" but it did not.',
+    }]})
+    session, counts = _query_aware_session(
+        mutation_responses=[stale],
+        head_response=_branch_head_response('landed-oid', parent='p', tree_oid='t'),
+    )
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
+        )
+    assert oid == 'landed-oid'
+
+
+def test_stale_data_error_but_branch_unrelated_still_raises(monkeypatch):
+    # STALE_DATA with a branch head that is NOT our commit (wrong parent) must still raise -
+    # we only swallow STALE_DATA when we can prove our intended commit landed.
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    stale = _http_response(200, {'errors': [{'type': 'STALE_DATA', 'message': 'stale'}]})
+    session, _ = _query_aware_session(
+        mutation_responses=[stale],
+        head_response=_branch_head_response('someone-elses', parent='other', tree_oid='t'),
+    )
+    with _patch_api(session):
+        with pytest.raises(RuntimeError, match='createCommitOnBranch failed'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+                changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
+            )
+
+
+def test_gateway_timeout_reconcile_tree_mismatch_keeps_retrying(monkeypatch):
+    # if the branch head is a signed child of expected_head_oid but with the WRONG tree, it is not
+    # our commit; reconcile returns None and the normal retry proceeds (and here succeeds).
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    ok = _http_response(200, _signed_commit_response('signed-after-retry'))
+    session, counts = _query_aware_session(
+        mutation_responses=[_http_response(504), ok],
+        head_response=_branch_head_response('other', parent='p', tree_oid='WRONG'),
+    )
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
+        )
+    assert oid == 'signed-after-retry'
+    assert counts['mutation'] == 2  # reconcile said "not landed", so the retry ran
+
+
+def test_final_attempt_504_reconciles_before_raising(monkeypatch):
+    # a 504 on the LAST attempt must still reconcile before raise_for_status(). Reconcile returns
+    # "not landed" for the first 4 attempts (branch unchanged) and finds our commit only on the
+    # 5th - exercising the post-loop reconcile rather than the in-loop one.
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = unittest.mock.Mock()
+    counts = {'mutation': 0}
+    landed = _branch_head_response('landed-oid', parent='p', tree_oid='t')
+    unchanged = _branch_head_response('p', parent='nope', tree_oid='t')  # head still at parent
+
+    def post(url, json=None, **kwargs):
+        query = (json or {}).get('query', '')
+        if 'createCommitOnBranch' in query:
+            counts['mutation'] += 1
+            return _http_response(504)
+        # head query: "landed" only once the mutation has been attempted max_attempts times
+        return landed if counts['mutation'] >= 5 else unchanged
+
+    session.post.side_effect = post
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
+        )
+    assert oid == 'landed-oid'
+    assert counts['mutation'] == 5  # all attempts ran; reconcile recovered after the final 504
 
 
 # These tests keep Git real, and replace only the GitHub GraphQL boundary.

@@ -41,6 +41,24 @@ mutation ($input: CreateCommitOnBranchInput!) {
 }
 '''
 
+# reads a branch's head-commit, to check whether a timed-out createCommitOnBranch already landed.
+_BRANCH_HEAD_QUERY = '''
+query ($owner: String!, $repo: String!, $ref: String!) {
+  repository(owner: $owner, name: $repo) {
+    ref(qualifiedName: $ref) {
+      target {
+        ... on Commit {
+          oid
+          tree { oid }
+          parents(first: 2) { nodes { oid } }
+          signature { isValid state wasSignedByGitHub }
+        }
+      }
+    }
+  }
+}
+'''
+
 
 @dataclasses.dataclass
 class FileChange:
@@ -191,6 +209,59 @@ def _graphql_endpoint(host: str | None) -> str:
     return f'https://{host}/api/graphql'
 
 
+def _signature_is_valid(signature: dict | None) -> bool:
+    signature = signature or {}
+    return (
+        signature.get('isValid') is True
+        and signature.get('state') == 'VALID'
+        and signature.get('wasSignedByGitHub') is True
+    )
+
+
+def _reconcile_branch_head(
+    *,
+    session,
+    endpoint: str,
+    repository: str,
+    branch: str,
+    expected_head_oid: str,
+    expected_tree_oid: str | None,
+) -> str | None:
+    '''
+    Returns the head-commit oid iff it is a GitHub-signed child of `expected_head_oid` whose tree
+    matches `expected_tree_oid` (when known) - i.e. the commit createCommitOnBranch was asked to
+    create already landed. Returns None otherwise, so the caller retries or raises as before.
+    '''
+    owner, _, repo = repository.partition('/')
+    variables = {'owner': owner, 'repo': repo, 'ref': f'refs/heads/{branch}'}
+    try:
+        response = session.post(
+            endpoint,
+            json={'query': _BRANCH_HEAD_QUERY, 'variables': variables},
+            timeout=(10, 60),
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.exceptions.RequestException, ValueError):
+        return None
+
+    if payload.get('errors'):
+        return None
+    ref = ((payload.get('data') or {}).get('repository') or {}).get('ref')
+    target = (ref or {}).get('target') or {}
+    oid = target.get('oid')
+    if not oid:
+        return None
+    if not _signature_is_valid(target.get('signature')):
+        return None
+    parents = [node['oid'] for node in (target.get('parents') or {}).get('nodes', [])]
+    if parents != [expected_head_oid]:
+        return None
+    if expected_tree_oid is not None and (target.get('tree') or {}).get('oid') != expected_tree_oid:
+        return None
+    return oid
+
+
 def create_signed_commit(
     *,
     token: str,
@@ -240,15 +311,24 @@ def create_signed_commit(
 
     session = github.github_api(token=token).session
 
-    # createCommitOnBranch signs server-side and can be slow or transiently fail under load.
-    # Retry over a bounded exponential backoff - the mutation is idempotent for our use
-    # (expectedHeadOid guards against double-apply). Two failure shapes must both be retried:
-    # connection errors (raised), and gateway/throttling statuses (429/502/503/504, returned as a
-    # normal response - without this a 504 slips past raise_for_status() and leaves the commit
-    # unsigned).
+    # Retry transient failures (connection errors; gateway/throttling statuses 429/502/503/504).
+    # A gateway timeout can lose the response after the branch was advanced server-side, so a plain
+    # retry would send a now-stale expectedHeadOid and fail with STALE_DATA - reconcile() detects
+    # that our commit already landed and returns it instead.
     endpoint = _graphql_endpoint(host)
     max_attempts = 5
     retryable_statuses = frozenset((429, 502, 503, 504))
+
+    def reconcile() -> str | None:
+        return _reconcile_branch_head(
+            session=session,
+            endpoint=endpoint,
+            repository=repository,
+            branch=branch,
+            expected_head_oid=expected_head_oid,
+            expected_tree_oid=expected_tree_oid,
+        )
+
     response = None
     for attempt in range(1, max_attempts + 1):
         try:
@@ -261,6 +341,8 @@ def create_signed_commit(
             requests.exceptions.Timeout,
             requests.exceptions.ConnectionError,
         ) as e:
+            if (landed := reconcile()) is not None:
+                return landed
             if attempt == max_attempts:
                 raise
             backoff = 2 ** (attempt - 1)
@@ -274,6 +356,8 @@ def create_signed_commit(
         # a retryable status is a successful POST, not an exception - retry in-loop, and on the
         # final attempt fall through to raise_for_status() below.
         if response.status_code in retryable_statuses and attempt < max_attempts:
+            if (landed := reconcile()) is not None:
+                return landed
             backoff = 2 ** (attempt - 1)
             print(
                 f'createCommitOnBranch POST returned HTTP {response.status_code} on attempt '
@@ -283,20 +367,24 @@ def create_signed_commit(
             continue
 
         break
+
+    # a retryable status on the final attempt may hide a landed commit; non-retryable 4xx cannot.
+    if response.status_code in retryable_statuses and (landed := reconcile()) is not None:
+        return landed
     response.raise_for_status()
     payload = response.json()
 
     if payload.get('errors'):
+        # STALE_DATA after a transient failure means our commit likely already landed - reconcile.
+        if any(e.get('type') == 'STALE_DATA' for e in payload['errors']):
+            if (landed := reconcile()) is not None:
+                return landed
         raise RuntimeError(f'createCommitOnBranch failed: {payload["errors"]}')
 
     commit = payload['data']['createCommitOnBranch']['commit']
     oid = commit['oid']
     signature = commit.get('signature') or {}
-    if (
-        signature.get('isValid') is not True
-        or signature.get('state') != 'VALID'
-        or signature.get('wasSignedByGitHub') is not True
-    ):
+    if not _signature_is_valid(signature):
         raise RuntimeError(
             f'createCommitOnBranch returned commit {oid} without a valid GitHub signature '
             f'(isValid={signature.get("isValid")!r}, state={signature.get("state")!r}, '
