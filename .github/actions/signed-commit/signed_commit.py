@@ -41,6 +41,75 @@ mutation ($input: CreateCommitOnBranchInput!) {
 }
 '''
 
+_BRANCH_HEAD_QUERY = '''
+query ($owner: String!, $name: String!, $qualifiedName: String!) {
+  repository(owner: $owner, name: $name) {
+    ref(qualifiedName: $qualifiedName) {
+      target {
+        ... on Commit {
+          oid
+          tree { oid }
+          parents(first: 2) { nodes { oid } }
+          signature { isValid state wasSignedByGitHub }
+        }
+      }
+    }
+  }
+}
+'''
+
+
+def _is_stale_data(errors) -> bool:
+    return any(isinstance(e, dict) and e.get('type') == 'STALE_DATA' for e in errors or ())
+
+
+def _recover_applied_commit(
+    *,
+    session,
+    endpoint: str,
+    repository: str,
+    branch: str,
+    expected_head_oid: str,
+    expected_tree_oid: str | None,
+) -> dict | None:
+    '''
+    after an ambiguous failure (gateway-timeout / connection-error), GitHub may still have applied
+    the mutation. Returns the branch-head commit if it is the commit we attempted to create (sole
+    parent is `expected_head_oid`, tree matches `expected_tree_oid` if given, GitHub-signed), else
+    None. A failing reconcile-query also yields None, so callers degrade to their normal error.
+    '''
+    owner, name = repository.split('/', 1)
+    try:
+        response = session.post(
+            endpoint,
+            json={
+                'query': _BRANCH_HEAD_QUERY,
+                'variables': {
+                    'owner': owner,
+                    'name': name,
+                    'qualifiedName': f'refs/heads/{branch}',
+                },
+            },
+            timeout=(10, 60),
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        print(f'reconciling branch-head of {repository}:{branch} failed ({type(e).__name__})')
+        return None
+    if payload.get('errors'):
+        return None
+    ref = ((payload.get('data') or {}).get('repository') or {}).get('ref') or {}
+    head = ref.get('target') or {}
+    parents = [p['oid'] for p in (head.get('parents') or {}).get('nodes') or ()]
+    if parents != [expected_head_oid]:
+        return None
+    if expected_tree_oid is not None and (head.get('tree') or {}).get('oid') != expected_tree_oid:
+        return None
+    if (head.get('signature') or {}).get('wasSignedByGitHub') is not True:
+        return None
+    return head
+
 
 @dataclasses.dataclass
 class FileChange:
@@ -241,8 +310,10 @@ def create_signed_commit(
     session = github.github_api(token=token).session
 
     # createCommitOnBranch signs server-side and can be slow or transiently fail under load.
-    # Retry over a bounded exponential backoff - the mutation is idempotent for our use
-    # (expectedHeadOid guards against double-apply). Two failure shapes must both be retried:
+    # Retry over a bounded exponential backoff - expectedHeadOid guards against double-apply.
+    # Caveat: a gateway-timeout does not mean the mutation failed - GitHub may have applied it,
+    # in which case the retry fails with STALE_DATA (handled by recovery below). Two failure
+    # shapes must both be retried:
     # connection errors (raised), and gateway/throttling statuses (429/502/503/504, returned as a
     # normal response - without this a 504 slips past raise_for_status() and leaves the commit
     # unsigned).
@@ -250,6 +321,7 @@ def create_signed_commit(
     max_attempts = 5
     retryable_statuses = frozenset((429, 502, 503, 504))
     response = None
+    ambiguous_failure = False
     for attempt in range(1, max_attempts + 1):
         try:
             response = session.post(
@@ -263,6 +335,7 @@ def create_signed_commit(
         ) as e:
             if attempt == max_attempts:
                 raise
+            ambiguous_failure = True
             backoff = 2 ** (attempt - 1)
             print(
                 f'createCommitOnBranch POST failed ({type(e).__name__}) on attempt '
@@ -274,6 +347,7 @@ def create_signed_commit(
         # a retryable status is a successful POST, not an exception - retry in-loop, and on the
         # final attempt fall through to raise_for_status() below.
         if response.status_code in retryable_statuses and attempt < max_attempts:
+            ambiguous_failure = True
             backoff = 2 ** (attempt - 1)
             print(
                 f'createCommitOnBranch POST returned HTTP {response.status_code} on attempt '
@@ -283,13 +357,41 @@ def create_signed_commit(
             continue
 
         break
-    response.raise_for_status()
-    payload = response.json()
 
-    if payload.get('errors'):
-        raise RuntimeError(f'createCommitOnBranch failed: {payload["errors"]}')
+    def recover():
+        commit = _recover_applied_commit(
+            session=session,
+            endpoint=endpoint,
+            repository=repository,
+            branch=branch,
+            expected_head_oid=expected_head_oid,
+            expected_tree_oid=expected_tree_oid,
+        )
+        if commit:
+            print(
+                'createCommitOnBranch: an earlier attempt was applied despite the transient '
+                f'error; using branch-head {commit["oid"]}'
+            )
+        return commit
 
-    commit = payload['data']['createCommitOnBranch']['commit']
+    commit = None
+    # the final attempt may itself be an ambiguous gateway-error while an earlier (or this)
+    # attempt was applied server-side - reconcile before raising.
+    if ambiguous_failure and response.status_code in retryable_statuses:
+        commit = recover()
+
+    if not commit:
+        response.raise_for_status()
+        payload = response.json()
+
+        if payload.get('errors'):
+            if ambiguous_failure and _is_stale_data(payload['errors']):
+                commit = recover()
+            if not commit:
+                raise RuntimeError(f'createCommitOnBranch failed: {payload["errors"]}')
+        else:
+            commit = payload['data']['createCommitOnBranch']['commit']
+
     oid = commit['oid']
     signature = commit.get('signature') or {}
     if (
