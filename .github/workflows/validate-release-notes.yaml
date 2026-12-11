@@ -25,7 +25,7 @@ jobs:
     environment: ${{ inputs.github-environment }}
     steps:
       - name: install-gardener-gha-libs
-        uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+        uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@7e347ab8b7cbf7fba1ec8411ce575a02ce8dd831
 
       - name: raise-on-malformed-release-notes
         shell: python
