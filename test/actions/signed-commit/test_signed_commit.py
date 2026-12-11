@@ -767,3 +767,62 @@ def test_signed_commit_branch_falls_back_to_managed_branch():
 def test_fetch_and_reset_gates_on_fetch_signed_commit():
     fetch = _signed_commit_step('fetch-and-reset')
     assert fetch['if'] == "${{ inputs.fetch-signed-commit == 'true' }}"
+
+
+# --- create_signed_commit: recovery when a timed-out attempt was actually applied ---
+
+_STALE = {'errors': [{'type': 'STALE_DATA', 'message': 'Expected branch to point to "p"'}]}
+
+
+def _branch_head_response(oid, parents, headline='m', body='', tree='t'):
+    return _http_response(200, {'data': {'repository': {'ref': {'target': {
+        'oid': oid,
+        'messageHeadline': headline,
+        'messageBody': body,
+        'tree': {'oid': tree},
+        'parents': {'nodes': [{'oid': p} for p in parents]},
+        'signature': {'isValid': True, 'state': 'VALID', 'wasSignedByGitHub': True},
+    }}}}})
+
+
+def test_stale_data_after_gateway_timeout_adopts_applied_commit(monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning([
+        _http_response(504),
+        _http_response(200, _STALE),
+        _branch_head_response('applied-oid', parents=['p'], tree='t'),
+    ])
+    with _patch_api(session):
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+            changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
+        )
+    assert oid == 'applied-oid'
+    assert session.post.call_count == 3
+
+
+@pytest.mark.parametrize('parents,headline', [(['other'], 'm'), (['p'], 'foreign commit')])
+def test_stale_data_after_gateway_timeout_rejects_foreign_head(monkeypatch, parents, headline):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning([
+        _http_response(504),
+        _http_response(200, _STALE),
+        _branch_head_response('x', parents=parents, headline=headline),
+    ])
+    with _patch_api(session):
+        with pytest.raises(RuntimeError, match='STALE_DATA'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+                changes=[sc.FileChange(path='a', content=b'x')],
+            )
+
+
+def test_stale_data_without_prior_transient_failure_is_not_recovered(monkeypatch):
+    session = _session_returning([_http_response(200, _STALE)])
+    with _patch_api(session):
+        with pytest.raises(RuntimeError, match='STALE_DATA'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+                changes=[sc.FileChange(path='a', content=b'x')],
+            )
+    session.post.assert_called_once()
