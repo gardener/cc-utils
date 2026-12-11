@@ -48,8 +48,6 @@ query ($owner: String!, $name: String!, $qualifiedName: String!) {
       target {
         ... on Commit {
           oid
-          messageHeadline
-          messageBody
           tree { oid }
           parents(first: 2) { nodes { oid } }
           signature { isValid state wasSignedByGitHub }
@@ -72,29 +70,33 @@ def _recover_applied_commit(
     repository: str,
     branch: str,
     expected_head_oid: str,
-    headline: str,
-    body: str,
+    expected_tree_oid: str | None,
 ) -> dict | None:
     '''
     after an ambiguous failure (gateway-timeout / connection-error), GitHub may still have applied
-    the mutation, so a retry fails with STALE_DATA. Returns the branch-head commit if it is the
-    commit we attempted to create (sole parent is `expected_head_oid`, same message), else None.
+    the mutation. Returns the branch-head commit if it is the commit we attempted to create (sole
+    parent is `expected_head_oid`, tree matches `expected_tree_oid` if given, GitHub-signed), else
+    None. A failing reconcile-query also yields None, so callers degrade to their normal error.
     '''
     owner, name = repository.split('/', 1)
-    response = session.post(
-        endpoint,
-        json={
-            'query': _BRANCH_HEAD_QUERY,
-            'variables': {
-                'owner': owner,
-                'name': name,
-                'qualifiedName': f'refs/heads/{branch}',
+    try:
+        response = session.post(
+            endpoint,
+            json={
+                'query': _BRANCH_HEAD_QUERY,
+                'variables': {
+                    'owner': owner,
+                    'name': name,
+                    'qualifiedName': f'refs/heads/{branch}',
+                },
             },
-        },
-        timeout=(10, 60),
-    )
-    response.raise_for_status()
-    payload = response.json()
+            timeout=(10, 60),
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.exceptions.RequestException, ValueError) as e:
+        print(f'reconciling branch-head of {repository}:{branch} failed ({type(e).__name__})')
+        return None
     if payload.get('errors'):
         return None
     ref = ((payload.get('data') or {}).get('repository') or {}).get('ref') or {}
@@ -102,9 +104,9 @@ def _recover_applied_commit(
     parents = [p['oid'] for p in (head.get('parents') or {}).get('nodes') or ()]
     if parents != [expected_head_oid]:
         return None
-    if head.get('messageHeadline') != headline:
+    if expected_tree_oid is not None and (head.get('tree') or {}).get('oid') != expected_tree_oid:
         return None
-    if (head.get('messageBody') or '').strip() != (body or '').strip():
+    if (head.get('signature') or {}).get('wasSignedByGitHub') is not True:
         return None
     return head
 
@@ -355,30 +357,40 @@ def create_signed_commit(
             continue
 
         break
-    response.raise_for_status()
-    payload = response.json()
+
+    def recover():
+        commit = _recover_applied_commit(
+            session=session,
+            endpoint=endpoint,
+            repository=repository,
+            branch=branch,
+            expected_head_oid=expected_head_oid,
+            expected_tree_oid=expected_tree_oid,
+        )
+        if commit:
+            print(
+                'createCommitOnBranch: an earlier attempt was applied despite the transient '
+                f'error; using branch-head {commit["oid"]}'
+            )
+        return commit
 
     commit = None
-    if payload.get('errors'):
-        if ambiguous_failure and _is_stale_data(payload['errors']):
-            commit = _recover_applied_commit(
-                session=session,
-                endpoint=endpoint,
-                repository=repository,
-                branch=branch,
-                expected_head_oid=expected_head_oid,
-                headline=headline,
-                body=body,
-            )
-            if commit:
-                print(
-                    'createCommitOnBranch: an earlier attempt was applied despite the transient '
-                    f'error; using branch-head {commit["oid"]}'
-                )
-        if not commit:
-            raise RuntimeError(f'createCommitOnBranch failed: {payload["errors"]}')
-    else:
-        commit = payload['data']['createCommitOnBranch']['commit']
+    # the final attempt may itself be an ambiguous gateway-error while an earlier (or this)
+    # attempt was applied server-side - reconcile before raising.
+    if ambiguous_failure and response.status_code in retryable_statuses:
+        commit = recover()
+
+    if not commit:
+        response.raise_for_status()
+        payload = response.json()
+
+        if payload.get('errors'):
+            if ambiguous_failure and _is_stale_data(payload['errors']):
+                commit = recover()
+            if not commit:
+                raise RuntimeError(f'createCommitOnBranch failed: {payload["errors"]}')
+        else:
+            commit = payload['data']['createCommitOnBranch']['commit']
 
     oid = commit['oid']
     signature = commit.get('signature') or {}

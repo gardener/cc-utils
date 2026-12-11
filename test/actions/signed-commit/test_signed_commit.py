@@ -386,14 +386,16 @@ def test_retries_on_connection_error_then_succeeds(monkeypatch):
 
 def test_exhausts_retries_on_persistent_gateway_status(monkeypatch):
     monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
-    session = _session_returning([_http_response(504) for _ in range(5)])
+    # 5 mutation attempts, then a (also failing) branch-head reconcile query
+    session = _session_returning([_http_response(504) for _ in range(6)])
     with _patch_api(session):
         with pytest.raises(requests.exceptions.HTTPError, match='504'):
             sc.create_signed_commit(
                 token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
                 changes=[sc.FileChange(path='a', content=b'x')],
             )
-    assert session.post.call_count == 5  # max_attempts, then final raise_for_status surfaces it
+    # max_attempts + reconcile, then final raise_for_status surfaces the original 504
+    assert session.post.call_count == 6
 
 
 def test_non_retryable_http_status_is_not_retried(monkeypatch):
@@ -774,15 +776,20 @@ def test_fetch_and_reset_gates_on_fetch_signed_commit():
 _STALE = {'errors': [{'type': 'STALE_DATA', 'message': 'Expected branch to point to "p"'}]}
 
 
-def _branch_head_response(oid, parents, headline='m', body='', tree='t'):
+def _branch_head_response(oid, parents, tree='t', signed=True):
     return _http_response(200, {'data': {'repository': {'ref': {'target': {
         'oid': oid,
-        'messageHeadline': headline,
-        'messageBody': body,
         'tree': {'oid': tree},
         'parents': {'nodes': [{'oid': p} for p in parents]},
-        'signature': {'isValid': True, 'state': 'VALID', 'wasSignedByGitHub': True},
+        'signature': {'isValid': signed, 'state': 'VALID', 'wasSignedByGitHub': signed},
     }}}}})
+
+
+def _create(**kwargs):
+    return sc.create_signed_commit(
+        token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
+        changes=[sc.FileChange(path='a', content=b'x')], **kwargs,
+    )
 
 
 def test_stale_data_after_gateway_timeout_adopts_applied_commit(monkeypatch):
@@ -793,36 +800,60 @@ def test_stale_data_after_gateway_timeout_adopts_applied_commit(monkeypatch):
         _branch_head_response('applied-oid', parents=['p'], tree='t'),
     ])
     with _patch_api(session):
-        oid = sc.create_signed_commit(
-            token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
-            changes=[sc.FileChange(path='a', content=b'x')], expected_tree_oid='t',
-        )
+        oid = _create(expected_tree_oid='t')
     assert oid == 'applied-oid'
     assert session.post.call_count == 3
 
 
-@pytest.mark.parametrize('parents,headline', [(['other'], 'm'), (['p'], 'foreign commit')])
-def test_stale_data_after_gateway_timeout_rejects_foreign_head(monkeypatch, parents, headline):
+def test_gateway_timeout_on_final_attempt_adopts_applied_commit(monkeypatch):
     monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
-    session = _session_returning([
-        _http_response(504),
-        _http_response(200, _STALE),
-        _branch_head_response('x', parents=parents, headline=headline),
-    ])
+    session = _session_returning(
+        [_http_response(504)] * 5 + [_branch_head_response('applied-oid', parents=['p'])]
+    )
+    with _patch_api(session):
+        oid = _create(expected_tree_oid='t')
+    assert oid == 'applied-oid'
+    assert session.post.call_count == 6
+
+
+def test_gateway_timeout_on_final_attempt_without_applied_commit_raises(monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning(
+        [_http_response(504)] * 5 + [_branch_head_response('p', parents=['pp'])]
+    )
+    with _patch_api(session):
+        with pytest.raises(requests.exceptions.HTTPError, match='504'):
+            _create(expected_tree_oid='t')
+
+
+@pytest.mark.parametrize('head', [
+    _branch_head_response('x', parents=['other']),
+    _branch_head_response('x', parents=['p'], tree='other-tree'),
+    _branch_head_response('x', parents=['p'], signed=False),
+])
+def test_stale_data_after_gateway_timeout_rejects_foreign_head(monkeypatch, head):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning([_http_response(504), _http_response(200, _STALE), head])
     with _patch_api(session):
         with pytest.raises(RuntimeError, match='STALE_DATA'):
-            sc.create_signed_commit(
-                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
-                changes=[sc.FileChange(path='a', content=b'x')],
-            )
+            _create(expected_tree_oid='t')
+
+
+@pytest.mark.parametrize('reconcile', [
+    _http_response(502),
+    requests.exceptions.ReadTimeout('reconcile timed out'),
+])
+def test_failing_reconcile_query_falls_back_to_original_error(monkeypatch, reconcile):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    session = _session_returning([_http_response(504), _http_response(200, _STALE), reconcile])
+    with _patch_api(session):
+        with pytest.raises(RuntimeError, match='STALE_DATA'):
+            _create(expected_tree_oid='t')
 
 
 def test_stale_data_without_prior_transient_failure_is_not_recovered(monkeypatch):
     session = _session_returning([_http_response(200, _STALE)])
     with _patch_api(session):
         with pytest.raises(RuntimeError, match='STALE_DATA'):
-            sc.create_signed_commit(
-                token='t', repository='o/r', branch='b', expected_head_oid='p', headline='m',
-                changes=[sc.FileChange(path='a', content=b'x')],
-            )
+            _create()
     session.post.assert_called_once()
