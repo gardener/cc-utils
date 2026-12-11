@@ -110,7 +110,7 @@ runs:
       shell: bash
       run: echo "::add-mask::${{ inputs.gh-token }}"
     - id: repo-metadata
-      uses: gardener/cc-utils/.github/actions/repo-metadata@master
+      uses: gardener/cc-utils/.github/actions/repo-metadata@7e347ab8b7cbf7fba1ec8411ce575a02ce8dd831
       with:
         gh-token: ${{ inputs.gh-token }}
     - name: params
