@@ -196,6 +196,18 @@ def test_host_is_allowed():
     # docker-hub split-host token service
     assert h('https://auth.docker.io/token', 'registry-1.docker.io')
     assert not h('https://auth.docker.io/token', 'eu.gcr.io')
+    # alibaba acr (ack) per-region split-host token service
+    ack = 'registry-eu-central-1.ack.aliyuncs.com'
+    assert h('https://dockerauth.eu-central-1.aliyuncs.com/auth?scope=x', ack)
+    assert not h('https://dockerauth.cn-hangzhou.aliyuncs.com/auth', ack)
+    assert not h('https://dockerauth.eu-central-1.aliyuncs.com.attacker.example/auth', ack)
+    assert not h('https://ack@dockerauth.eu-central-1.aliyuncs.com/auth', ack)
+    assert not h('http://dockerauth.eu-central-1.aliyuncs.com/auth', ack)
+    assert not h('https://dockerauth.eu-central-1.aliyuncs.com/auth', 'eu.gcr.io')
+    assert not h(
+        'https://dockerauth.x.attacker.example.aliyuncs.com/auth',
+        'registry-x.attacker.example.ack.aliyuncs.com',
+    )
     # public ECR realm is same-host
     assert h('https://public.ecr.aws/token/', 'public.ecr.aws')
     # scheme: http refused unless insecure opt-in
