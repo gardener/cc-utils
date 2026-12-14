@@ -1,0 +1,131 @@
+name: Read secrets from GCP Secret Manager
+description: |
+  An opinionated action that authenticates against GCP via Workload Identity
+  Federation (using the calling run's GitHub OIDC token) and reads one or more
+  secrets from GCP Secret Manager, exporting each as an environment variable.
+
+  It is the GCP-SM counterpart to `hashicorp/vault-action`: the `secrets` input
+  mirrors that action's `secrets:` block so migrating a workflow is a near
+  mechanical swap.
+
+  For each mapping line, the referenced GCP-SM secret's latest version is read
+  and exported to `$GITHUB_ENV` as the chosen variable name (masked in logs).
+  Downstream steps consume the values via `${{ env.<NAME> }}`.
+
+  Requires:
+    - `id-token: write` on the calling job (for the GitHub OIDC token)
+    - a Workload Identity Federation provider + service-account trusting this
+      repository, and `roles/secretmanager.secretAccessor` on the target secrets
+      (configured by the repository / project owners — out of scope of this action)
+
+inputs:
+  project:
+    required: true
+    description: |
+      The GCP project to read the secrets from. By convention, pass-in the
+      repository/organization variable `GCP_PROJECT`.
+  workload-identity-provider:
+    required: true
+    description: |
+      The full resource name of the Workload Identity Federation provider to
+      authenticate against, e.g.
+      `projects/<proj-num>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+      By convention, pass-in the variable `GCP_WORKLOAD_IDENTITY_PROVIDER`.
+  service-account:
+    required: true
+    description: |
+      The GCP service-account (email) to impersonate via Workload Identity
+      Federation. By convention, pass-in the variable `GCP_SERVICE_ACCOUNT`.
+  secrets:
+    required: true
+    description: |
+      Newline-separated mapping of GCP-SM secrets to environment variables, in
+      the form `<gcp-sm-secret-name> [field] | <ENV_VAR_NAME>`:
+
+      - `<gcp-sm-secret-name>` is the GCP Secret Manager secret ID (latest
+        version is read).
+      - `[field]` is optional. If given, the secret payload is parsed as
+        YAML/JSON and this key is extracted (mirrors `hashicorp/vault-action`'s
+        per-field selection). If omitted, the whole payload is exported verbatim.
+      - `<ENV_VAR_NAME>` is the environment variable the value is exported to.
+
+      Example (equivalent to a vault-action `secrets:` block):
+      ```
+      secrets: |
+        aws-ses-secret-access-key | AWS_SES_ACCESS_KEY ;
+        gardener-github-actions-private-key | GARDENER_GITHUB_ACTIONS_PRIVATE_KEY
+      ```
+      A trailing ` ;` per line is tolerated (for visual parity with vault-action).
+
+runs:
+  using: composite
+  steps:
+    - name: auth-to-gcp
+      id: gcp-auth
+      uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2.1.13
+      with:
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        service_account: ${{ inputs.service-account }}
+        token_format: access_token # ~1h TTL; adequate for a single run
+    - name: setup-gcloud
+      uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2.2.1
+    - name: read-secrets
+      shell: bash
+      env:
+        GCP_PROJECT: ${{ inputs.project }}
+        SECRETS: ${{ inputs.secrets }}
+      run: |
+        set -euo pipefail
+
+        # parse each mapping line: "<name> [field] | <ENV_VAR>", tolerating a
+        # trailing ';' (vault-action visual parity) and surrounding whitespace.
+        while IFS= read -r raw; do
+          line="${raw%;}"                       # drop a trailing ';'
+          line="$(echo "${line}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          [ -z "${line}" ] && continue
+
+          lhs="${line%%|*}"                      # "<name> [field]"
+          env_var="${line##*|}"                  # "<ENV_VAR>"
+          lhs="$(echo "${lhs}" | sed 's/[[:space:]]*$//')"
+          env_var="$(echo "${env_var}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
+          if [ "${lhs}" = "${line}" ] || [ -z "${env_var}" ]; then
+            echo "::error::malformed secrets mapping line (expected '<name> [field] | <ENV_VAR>'): ${raw}"
+            exit 1
+          fi
+
+          secret_name="$(echo "${lhs}" | awk '{print $1}')"
+          field="$(echo "${lhs}" | awk '{print $2}')"   # empty if not given
+
+          payload="$(gcloud secrets versions access latest \
+            --secret="${secret_name}" \
+            --project="${GCP_PROJECT}")" || {
+            echo "::error::failed to read secret '${secret_name}' from project '${GCP_PROJECT}'"
+            exit 1
+          }
+
+          if [ -n "${field}" ]; then
+            # parse as YAML (superset of JSON) and extract the field
+            value="$(printf '%s' "${payload}" | yq -r ".${field}")"
+            if [ "${value}" = "null" ]; then
+              echo "::error::field '${field}' not found in secret '${secret_name}'"
+              exit 1
+            fi
+          else
+            value="${payload}"
+          fi
+
+          # mask every line of the value (handles multiline secrets, e.g. PEM keys)
+          while IFS= read -r vl; do
+            [ -n "${vl}" ] && echo "::add-mask::${vl}"
+          done <<< "${value}"
+
+          # export to $GITHUB_ENV using the heredoc form (multiline-safe)
+          {
+            echo "${env_var}<<__GCP_SM_EOF__"
+            echo "${value}"
+            echo "__GCP_SM_EOF__"
+          } >> "${GITHUB_ENV}"
+
+          echo "exported ${env_var} from gcp-sm secret ${secret_name}${field:+ (field: ${field})}"
+        done <<< "${SECRETS}"
