@@ -664,6 +664,7 @@ runs:
         done < /tmp/tags
 
     - name: push release-commit
+      id: push-release-commit
       shell: bash
       run: |
         set -eu
@@ -696,26 +697,36 @@ runs:
           exit 0
         fi
 
-        version="${{ steps.preprocess.outputs.version }}"
         echo "we failed to push release-commit to ${{ github.ref }} - trying to merge"
         git fetch origin "${{ github.ref }}"
+        branch_tip="$(git rev-parse FETCH_HEAD)"
         git checkout -B "${{ github.ref_name }}" FETCH_HEAD
-        if git merge "${orig_ref}" -m "merge back from release ${version}"; then
-          git push origin "@:${{ github.ref }}"
-          exit 0
-        else
-          echo "Warning: failed to merge release-commit back to ${{ github.ref }}"
+        if ! tree="$(git merge-tree --write-tree "${branch_tip}" "${orig_ref}")"; then
+          echo "::warning::failed to merge release-commit back to ${{ github.ref }}"
           echo "release will continue as tag was successfully pushed"
-          # abort merge
-          rm -f .git/MERGE_HEAD
-          git reset --hard FETCH_HEAD
-          git checkout -B "${{ github.ref_name }}"
-          # at this point, repository should have clean checkout of source-branch, pointing to
-          # head-commit (discarding previous failed merge-attempt + also release-commit)
-          # -> this should be okay:
-          #   - tag was pushed
-          #   - we still might succeed in publishing bump-commit
+          exit 0
         fi
+        if [ "${tree}" = "$(git rev-parse "${branch_tip}^{tree}")" ]; then
+          echo "release changes are already present on ${{ github.ref }}"
+          exit 0
+        fi
+        # single parent, as createCommitOnBranch cannot create merge-commits
+        merge_commit="$(git commit-tree "${tree}" -p "${branch_tip}" \
+          -m "merge back from release ${{ steps.preprocess.outputs.version }}")"
+        git reset -q --hard "${merge_commit}"
+        echo "branch-tip=${branch_tip}" >> "${GITHUB_OUTPUT}"
+        echo "source-commit=${merge_commit}" >> "${GITHUB_OUTPUT}"
+
+    - name: sign release-merge commit
+      if: ${{ steps.push-release-commit.outputs.source-commit }}
+      uses: gardener/cc-utils/.github/actions/signed-commit@master
+      with:
+        token: ${{ inputs.git-push-token || inputs.github-token }}
+        branch: ${{ github.ref_name }}
+        expected-head-oid: ${{ steps.push-release-commit.outputs.branch-tip }}
+        source-commit: ${{ steps.push-release-commit.outputs.source-commit }}
+        message: 'merge back from release ${{ steps.preprocess.outputs.version }}'
+        fetch-signed-commit: 'true' # bump-commit builds on local HEAD
 
     - name: create github-release
       if: ${{ inputs.release-on-github == 'true' }}
