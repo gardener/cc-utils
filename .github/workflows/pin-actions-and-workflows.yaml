@@ -58,7 +58,7 @@ jobs:
       contents: read
       id-token: write  # required for trusted-checkout OIDC token exchange
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@b19cb34d02a6e53d9b3c0d0ba1d6fb319fd91dc5
         with:
           fetch-depth: 0
           token-server: ${{ vars.FEDERATED_GITHUB_ACCESS_TOKEN_SERVER }}
@@ -66,7 +66,7 @@ jobs:
           github-auth-token-permissions: |
             contents: write
             workflows: write
-      - uses: gardener/cc-utils/.github/actions/bundle-gardener-gha-libs@master
+      - uses: gardener/cc-utils/.github/actions/bundle-gardener-gha-libs@4455dd9da815397d6c8110c437ea8359efe96b6e
         id: bundle
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -82,7 +82,7 @@ jobs:
     outputs:
       pin-tip: ${{ steps.pin.outputs.pin-tip }}  # transitively-frozen tip; empty on a no-op run
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@b19cb34d02a6e53d9b3c0d0ba1d6fb319fd91dc5
         id: checkout
         with:
           fetch-depth: 0  # full history required for git worktree operations
@@ -107,7 +107,7 @@ jobs:
           cp /tmp/bundle-arm64/wheels/*.whl /tmp/gardener-gha-libs-bundle/wheels/
       - name: pin-actions-and-workflows
         id: pin
-        uses: gardener/cc-utils/.github/actions/pin-actions-and-workflows@master
+        uses: gardener/cc-utils/.github/actions/pin-actions-and-workflows@2c32c3b578da97a99f0b706805477320d84353d9
         with:
           own-ref: ${{ inputs.own-ref }}
           own-org: ${{ inputs.own-org }}
