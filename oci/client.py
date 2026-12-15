@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import random
+import re
 import tempfile
 import threading
 import time
@@ -270,6 +271,22 @@ _SPLIT_HOST_TOKEN_SERVICES = {
     'registry-1.docker.io': {'auth.docker.io'},
 }
 
+# Alibaba Cloud ACR (ACK) serves its bearer-token realm from a per-region host:
+#   registry-<region>.ack.aliyuncs.com -> dockerauth.<region>.aliyuncs.com
+# the region label is restricted to [a-z0-9-] so it cannot smuggle in dots or userinfo.
+_ALIYUN_ACK_REGISTRY = re.compile(r'^registry-([a-z0-9-]+)\.ack\.aliyuncs\.com$')
+
+
+def _split_host_token_services(expected_netloc: str) -> set[str]:
+    if (allowed := _SPLIT_HOST_TOKEN_SERVICES.get(expected_netloc)):
+        return allowed
+
+    if (m := _ALIYUN_ACK_REGISTRY.match(expected_netloc)):
+        return {f'dockerauth.{m.group(1)}.aliyuncs.com'}
+
+    return set()
+
+
 # upper bound on pages followed during Link-header pagination; a registry that keeps returning a
 # next-url (even same-host) must not be able to hold a client in an unbounded loop
 _MAX_PAGINATION_PAGES = 10_000
@@ -311,7 +328,7 @@ def host_is_allowed(
     if url_netloc == expected:
         return True
 
-    return parsed.netloc.lower() in _SPLIT_HOST_TOKEN_SERVICES.get(expected, set())
+    return parsed.netloc.lower() in _split_host_token_services(expected)
 
 
 def require_same_registry_host(
