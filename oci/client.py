@@ -269,6 +269,7 @@ def _scope(image_reference: str | om.OciImageReference, action: str):
 # itself (split-host token service). Keep this minimal and backed by real configurations.
 _SPLIT_HOST_TOKEN_SERVICES = {
     'registry-1.docker.io': {'auth.docker.io'},
+    'cr.fluentbit.io': {'auth.docker.io'},
 }
 
 # Alibaba Cloud ACR (ACK) serves its bearer-token realm from a per-region host:

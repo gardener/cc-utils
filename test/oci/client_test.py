@@ -215,6 +215,20 @@ def test_host_is_allowed():
     assert h('http://eu.gcr.io/v2/x', 'eu.gcr.io', disable_tls_validation=True)
 
 
+def test_host_is_allowed_fluent_bit_split_host_realm():
+    h = co.host_is_allowed
+    registry = 'cr.fluentbit.io'
+    assert h('https://auth.docker.io/token?scope=repository:fluent/fluent-bit:pull', registry)
+    assert not h('http://auth.docker.io/token', registry)
+    assert not h('https://auth.docker.io:444/token', registry)
+    assert not h('https://auth.docker.io.attacker.example/token', registry)
+    assert not h('https://cr.fluentbit.io@auth.docker.io/token', registry)
+    assert not h('https://auth.docker.io@attacker.example/token', registry)
+    assert not h('https://attacker.example/token', registry)
+    assert not h('https://auth.docker.io/token', 'cr.fluentbit.io.attacker.example')
+    assert not h('https://auth.docker.io/token', 'other.fluentbit.io')
+
+
 def test_require_same_registry_host_raises():
     import pytest
     with pytest.raises(ValueError):
@@ -286,6 +300,35 @@ def test_authenticate_allows_docker_hub_split_host_realm():
                 raise AssertionError('docker-hub split-host realm was wrongly refused') from e
         except Exception:
             pass  # token/json parsing issues on the mock 200 are not what this test checks
+
+
+def test_authenticate_allows_fluent_bit_split_host_realm():
+    client = _client_for_realm_test()
+    image_reference = 'cr.fluentbit.io/fluent/fluent-bit:latest'
+    scope = 'repository:fluent/fluent-bit:pull'
+    challenge = _mock_response(401, headers={
+        'www-authenticate': (
+            'Bearer realm="https://auth.docker.io/token",service="registry.docker.io"'
+        ),
+    })
+    token_response = _mock_response(200)
+    token_response.json.return_value = {'token': 'fluent-bit-token', 'expires_in': 300}
+
+    with unittest.mock.patch.object(
+        client.session, 'get', side_effect=[challenge, token_response],
+    ) as get:
+        client._authenticate(image_reference=image_reference, scope=scope)
+
+    assert get.call_count == 2
+    assert get.call_args_list[0].kwargs['url'] == 'https://cr.fluentbit.io/v2/'
+    assert get.call_args_list[1].kwargs['url'] == (
+        'https://auth.docker.io/token?'
+        'scope=repository%3Afluent%2Ffluent-bit%3Apull&service=registry.docker.io'
+    )
+    assert get.call_args_list[1].kwargs['auth'] is None
+    assert client.token_cache.token(image_reference=image_reference, scope=scope).token == (
+        'fluent-bit-token'
+    )
 
 
 def test_put_blob_single_post_refuses_cross_host_location():
