@@ -128,7 +128,7 @@ jobs:
     steps:
       - name: retrieve-params
         if: ${{ inputs.push == 'if-possible' }}
-        uses: gardener/cc-utils/.github/actions/download-artifact@master
+        uses: gardener/cc-utils/.github/actions/download-artifact@4455dd9da815397d6c8110c437ea8359efe96b6e
         with:
           name: prepare-workflow-values
       - name: check-params
@@ -156,13 +156,13 @@ jobs:
 
       - name: fetch-ocm-fragments
         id: fetch-ocm
-        uses: gardener/cc-utils/.github/actions/merge-ocm-fragments@master
+        uses: gardener/cc-utils/.github/actions/merge-ocm-fragments@27f191acaa6191d0e3a273b4612fd7199e368265
         with:
           component-descriptor: ${{ inputs.component-descriptor }}
           component-descriptor-artefact: base-component-descriptor
           ctx: ${{ inputs.ocm-ctx }}
           upload-artifact-name: ''
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@b19cb34d02a6e53d9b3c0d0ba1d6fb319fd91dc5
         with:
           remove-trusted-label: false
       - name: inject-authtoken
@@ -179,7 +179,7 @@ jobs:
           hostname=$(echo '${{ inputs.oci-registry }}' | cut -d/ -f1 )
           echo "extra-auths={\"$hostname\": {\"auth\": \"${{ secrets.auth-token }}\" }}" >> $GITHUB_OUTPUT
       - name: build-helmchart
-        uses: gardener/cc-utils/.github/actions/helmchart@master
+        uses: gardener/cc-utils/.github/actions/helmchart@b9667cc4c824cbec00fe576ec1dfa173b0c9be46
         with:
           name: ${{ inputs.name }}
           dir: ${{ inputs.dir }}
