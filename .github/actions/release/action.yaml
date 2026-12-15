@@ -664,6 +664,7 @@ runs:
         done < /tmp/tags
 
     - name: push release-commit
+      id: push-release-commit
       shell: bash
       run: |
         set -eu
@@ -696,25 +697,70 @@ runs:
           exit 0
         fi
 
-        version="${{ steps.preprocess.outputs.version }}"
         echo "we failed to push release-commit to ${{ github.ref }} - trying to merge"
         git fetch origin "${{ github.ref }}"
         git checkout -B "${{ github.ref_name }}" FETCH_HEAD
-        if git merge "${orig_ref}" -m "merge back from release ${version}"; then
-          git push origin "@:${{ github.ref }}"
-          exit 0
+        # Prepare only the merge tree; GitHub must create and sign the resulting commit.
+        # --no-ff also prevents a fast-forward from bypassing --no-commit.
+        if git merge --no-commit --no-ff "${orig_ref}"; then
+          if git diff --cached --quiet; then
+            # The release changes may already be present on the source-branch.
+            if git rev-parse --verify -q MERGE_HEAD >/dev/null; then
+              git merge --abort
+            fi
+            exit 0
+          fi
+          echo "branch-tip=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "merge-required=true" >> "${GITHUB_OUTPUT}"
+          # Limit signing to the exact staged merge paths, excluding untracked runner artifacts.
+          python3 - <<'PY'
+        import os
+        import secrets
+        import subprocess
+
+        paths = subprocess.check_output(
+            ('git', 'diff', '--cached', '--name-only', '-z'),
+        ).decode('utf-8').rstrip('\0').split('\0')
+        if any('\n' in path or '\r' in path for path in paths):
+            raise ValueError('merge paths must not contain newlines')
+        delimiter = f'EOF_{secrets.token_hex(16)}'
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write(f'paths<<{delimiter}\n')
+            for path in paths:
+                output.write(f':(literal){path}\n')
+            output.write(f'{delimiter}\n')
+        PY
         else
           echo "Warning: failed to merge release-commit back to ${{ github.ref }}"
           echo "release will continue as tag was successfully pushed"
           # abort merge
-          rm -f .git/MERGE_HEAD
-          git reset --hard FETCH_HEAD
-          git checkout -B "${{ github.ref_name }}"
+          if git rev-parse --verify -q MERGE_HEAD >/dev/null; then
+            git merge --abort
+          fi
           # at this point, repository should have clean checkout of source-branch, pointing to
           # head-commit (discarding previous failed merge-attempt + also release-commit)
           # -> this should be okay:
           #   - tag was pushed
           #   - we still might succeed in publishing bump-commit
+        fi
+
+    - name: sign release-merge changes
+      if: ${{ steps.push-release-commit.outputs.merge-required == 'true' }}
+      uses: gardener/cc-utils/.github/actions/signed-commit@master
+      with:
+        token: ${{ inputs.git-push-token || inputs.github-token }}
+        branch: ${{ github.ref_name }}
+        expected-head-oid: ${{ steps.push-release-commit.outputs.branch-tip }}
+        paths: ${{ steps.push-release-commit.outputs.paths }}
+        message: 'merge back from release ${{ steps.preprocess.outputs.version }}'
+
+    - name: cleanup release-merge worktree
+      if: ${{ always() && steps.push-release-commit.outputs.merge-required == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        if git rev-parse --verify -q MERGE_HEAD >/dev/null; then
+          git merge --abort
         fi
 
     - name: create github-release
