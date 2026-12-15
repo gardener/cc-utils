@@ -40,13 +40,13 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
-    - uses: gardener/cc-utils/.github/actions/oci-auth@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@31fccf6677b75280e202fd123c4d10eca72307d3
+    - uses: gardener/cc-utils/.github/actions/oci-auth@0b27c805d6e67ea39526c6576fa0e539d79627bf
       with:
         oci-image-reference: ${{ inputs.ocm-repositories }} # only the first entry will be used
     - name: download-component-descriptor-artifact
       if: ${{ inputs.component-descriptor-artifact != '' }}
-      uses: gardener/cc-utils/.github/actions/download-artifact@master
+      uses: gardener/cc-utils/.github/actions/download-artifact@31fccf6677b75280e202fd123c4d10eca72307d3
       with:
         name: ${{ inputs.component-descriptor-artifact }}
         path: /tmp/cd-artifact
