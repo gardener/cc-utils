@@ -102,7 +102,7 @@ runs:
       shell: bash
       run: echo "::add-mask::${{ inputs.token }}"
     - name: install-gardener-gha-libs
-      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@a893e689faf4e71f64d04cf6955ebb10aa1c0948
     - name: validate-inputs
       shell: bash
       env:
