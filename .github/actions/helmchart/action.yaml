@@ -121,11 +121,11 @@ runs:
     - name: mask-sensitive-inputs
       shell: bash
       run: echo "::add-mask::${{ inputs.gh-token }}"
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@a5e0ea7d495da658270ec7a91fea9b66b6cb3f54
     - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
     - name: download-component-descriptor-artifact
       if: ${{ inputs.component-descriptor-artifact != '' }}
-      uses: gardener/cc-utils/.github/actions/download-artifact@master
+      uses: gardener/cc-utils/.github/actions/download-artifact@a5e0ea7d495da658270ec7a91fea9b66b6cb3f54
       with:
         name: ${{ inputs.component-descriptor-artifact }}
         path: /tmp/cd-artifact
@@ -155,7 +155,7 @@ runs:
         EOF
     - name: authenticate
       if: ${{ inputs.push == 'true' }}
-      uses: gardener/cc-utils/.github/actions/oci-auth@master
+      uses: gardener/cc-utils/.github/actions/oci-auth@c8642208ddf60638c40ca0a37fe3259e9431a843
       with:
         oci-image-reference: ${{ inputs.oci-registry }}
         gh-token: ${{ inputs.gh-token }}
@@ -318,7 +318,7 @@ runs:
           )
 
     - name: export-ocm-fragments
-      uses: gardener/cc-utils/.github/actions/export-ocm-fragments@master
+      uses: gardener/cc-utils/.github/actions/export-ocm-fragments@b160f11cbc4b4a35e70709b74155af0c46840756
       with:
         ocm-resources-file: ocm-resources.yaml
         blobs-directory: blobs.d
