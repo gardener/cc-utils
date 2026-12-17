@@ -76,17 +76,17 @@ runs:
 
     - name: import-release-commit
       if: ${{ inputs.release-commit-objects-artefact != '' }}
-      uses: gardener/cc-utils/.github/actions/import-commit@master
+      uses: gardener/cc-utils/.github/actions/import-commit@b8af30a2c4030abfc98a05c5a29ecac1b8128220
       with:
         commit-objects-artefact: ${{ inputs.release-commit-objects-artefact }}
         after-import: noop
 
-    - uses: gardener/cc-utils/.github/actions/bundle-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/bundle-gardener-gha-libs@9418c6de8fe8c6ff8a696104a10718b421d181d1
       id: bundle
       if: ${{ inputs.bundle-dir == '' }}
 
     - name: install-gardener-gha-libs
-      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+      uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@9418c6de8fe8c6ff8a696104a10718b421d181d1
       with:
         bundle-dir: ${{ inputs.bundle-dir || steps.bundle.outputs.bundle-dir }}
 
