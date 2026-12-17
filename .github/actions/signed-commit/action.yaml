@@ -15,8 +15,12 @@ description: |
   Requires a checked-out git-repository and performs `install-gardener-gha-libs` itself.
 
   Caveat: `createCommitOnBranch` cannot set per-file modes. New executable files, mode changes,
-  symlink writes, and gitlink changes are rejected before mutation. Existing regular-file modes
-  are inherited from the tree at `expected-head-oid`.
+  and symlink writes are rejected before mutation. Existing regular-file modes are inherited from
+  the tree at `expected-head-oid`.
+
+  Submodule (gitlink) changes are committed via the REST Git Data API instead. The signature is
+  checked before the branch moves, so an unsigned commit fails the action without publishing it.
+  GitHub documents signing of such commits for github.com, not for GitHub Enterprise Server.
 
 inputs:
   token:
