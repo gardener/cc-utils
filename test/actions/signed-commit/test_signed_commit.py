@@ -65,7 +65,7 @@ def test_bump_scenario_detects_version_and_deletion(repo):
     (repo / 'VERSION').write_text('1.1.0-dev\n')             # version bump
     (repo / '.ocm' / 'release-notes' / 'old.yaml').unlink()  # consumed release-note
 
-    changes = sc.changes_from_worktree(parent_sha=_head(repo))
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=_head(repo))
     by_path = {c.path: c for c in changes}
 
     assert set(by_path) == {'VERSION', '.ocm/release-notes/old.yaml'}
@@ -77,13 +77,13 @@ def test_bump_scenario_detects_version_and_deletion(repo):
 
 def test_detects_untracked_file(repo):
     (repo / 'NEW.txt').write_text('new\n')
-    changes = sc.changes_from_worktree(parent_sha=_head(repo))
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=_head(repo))
     assert any(c.path == 'NEW.txt' and c.content == b'new\n' for c in changes)
 
 
 def test_binary_content_preserved(repo):
     (repo / 'b.bin').write_bytes(b'\xff\xfe\x00\x01')
-    changes = sc.changes_from_worktree(parent_sha=_head(repo))
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=_head(repo))
     binary = next(c for c in changes if c.path == 'b.bin')
     assert binary.content == b'\xff\xfe\x00\x01'
 
@@ -91,13 +91,13 @@ def test_binary_content_preserved(repo):
 def test_paths_restriction(repo):
     (repo / 'VERSION').write_text('2.0.0\n')
     (repo / 'OTHER.txt').write_text('x\n')
-    changes = sc.changes_from_worktree(parent_sha=_head(repo), paths=['VERSION'])
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=_head(repo), paths=['VERSION'])
     assert [c.path for c in changes] == ['VERSION']
 
 
 def test_absent_pathspec_is_tolerated(repo):
     (repo / 'VERSION').write_text('2.0.0\n')
-    changes = sc.changes_from_worktree(
+    changes, _ = sc.changes_and_tree_from_worktree(
         parent_sha=_head(repo),
         paths=['VERSION', '.ocm/does-not-exist/'],
     )
@@ -105,12 +105,14 @@ def test_absent_pathspec_is_tolerated(repo):
 
 
 def test_no_changes_returns_empty(repo):
-    assert sc.changes_from_worktree(parent_sha=_head(repo)) == []
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=_head(repo))
+    assert changes == []
 
 
 # --- create_signed_commit: GraphQL payload (mocked POST) ---
 
 import base64
+import functools
 import re
 import unittest.mock
 
@@ -475,7 +477,7 @@ def _git_tree_api(repo, reported_tree=None):
 def test_worktree_reads_normalised_index_blobs(repo):
     (repo / '.gitattributes').write_text('VERSION text eol=lf\n')
     (repo / 'VERSION').write_bytes(b'2.0.0\r\n')
-    changes = sc.changes_from_worktree(parent_sha=_head(repo))
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=_head(repo))
     assert next(c.content for c in changes if c.path == 'VERSION') == b'2.0.0\n'
     assert (repo / 'VERSION').read_bytes() == b'2.0.0\r\n'
 
@@ -522,7 +524,7 @@ def test_worktree_path_filter_verifies_only_selected_tree(repo, monkeypatch):
 @pytest.mark.parametrize('old_mode,new_mode', [
     (None, '100755'), ('100644', '100755'), ('100755', '100644'),
     (None, '120000'), ('100644', '120000'), ('120000', '100644'),
-    ('120000', '120000'), (None, '160000'), ('160000', '160000'),
+    ('120000', '120000'), ('100644', '160000'), ('160000', '100644'),
 ])
 def test_unrepresentable_modes_fail_before_post(repo, monkeypatch, old_mode, new_mode):
     def entry(mode, value):
@@ -857,3 +859,268 @@ def test_stale_data_without_prior_transient_failure_is_not_recovered(monkeypatch
         with pytest.raises(RuntimeError, match='STALE_DATA'):
             _create()
     session.post.assert_called_once()
+
+
+# --- submodule gitlinks: committed via the REST Git Data API ---
+
+class _GitRestApi:
+    '''Fake REST Git Data API that creates real Git objects in the test repository.'''
+
+    def __init__(self, repo, branch_head, verification=None, ref_moved_to=None):
+        self.repo = repo
+        self.refs = {'main': branch_head}
+        self.verification = (
+            {'verified': True, 'reason': 'valid'} if verification is None else verification
+        )
+        self.ref_moved_to = ref_moved_to
+        self.calls = []
+        self.patch_responses = []  # optional queue of responses/exceptions for PATCH
+        self.session = unittest.mock.Mock()
+        for method in ('get', 'post', 'patch'):
+            getattr(self.session, method).side_effect = functools.partial(
+                self.request, method.upper(),
+            )
+
+    def _git(self, *args, input=None, env=None):
+        return subprocess.run(
+            ('git', '-C', str(self.repo), *args), input=input, env=env,
+            capture_output=True, check=True,
+        ).stdout.decode().strip()
+
+    def request(self, method, url, json=None, timeout=None):
+        assert not url.endswith('/graphql'), 'GraphQL must not be used for gitlinks'
+        path = url.split('/repos/o/r/', 1)[1]
+        self.calls.append((method, path, json))
+        if method == 'POST' and path == 'git/blobs':
+            sha = self._git('hash-object', '-w', '--stdin', input=base64.b64decode(json['content']))
+            return _http_response(201, {'sha': sha})
+        if method == 'GET' and path.startswith('git/commits/'):
+            return _http_response(200, {'tree': {'sha': self._git(
+                'rev-parse', f'{path.removeprefix("git/commits/")}^{{tree}}',
+            )}})
+        if method == 'POST' and path == 'git/trees':
+            with tempfile.TemporaryDirectory() as tmp:
+                env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, 'index'))
+                self._git('read-tree', json['base_tree'], env=env)
+                for entry in json['tree']:
+                    if entry['sha'] is None:
+                        self._git('update-index', '--force-remove', '--', entry['path'], env=env)
+                    else:
+                        self._git(
+                            'update-index', '--add', '--cacheinfo',
+                            entry['mode'], entry['sha'], entry['path'], env=env,
+                        )
+                return _http_response(201, {'sha': self._git('write-tree', env=env)})
+        if method == 'POST' and path == 'git/commits':
+            assert set(json) == {'message', 'tree', 'parents'}  # no author/committer/signature
+            sha = self._git(
+                'commit-tree', json['tree'], *[a for p in json['parents'] for a in ('-p', p)],
+                '-m', json['message'],
+            )
+            return _http_response(201, {
+                'sha': sha, 'tree': {'sha': json['tree']}, 'verification': self.verification,
+            })
+        if method == 'GET' and path == 'git/refs/heads/main':
+            if self.ref_moved_to:
+                self.refs['main'] = self.ref_moved_to
+            return _http_response(200, {'object': {'sha': self.refs['main']}})
+        if method == 'PATCH' and path == 'git/refs/heads/main':
+            if self.patch_responses:
+                item = self.patch_responses.pop(0)
+                if item == 'apply-then-timeout':
+                    self.refs['main'] = json['sha']
+                    raise requests.exceptions.Timeout()
+                return item
+            assert json['force'] is False
+            self.refs['main'] = json['sha']
+            return _http_response(200, {'object': {'sha': json['sha']}})
+        raise AssertionError(f'unexpected request {method} {path}')
+
+    def patched(self):
+        return _patch_api(self.session)
+
+    def methods(self):
+        return [(m, p) for m, p, _ in self.calls]
+
+
+def _nested_repo(path):
+    '''A checked-out submodule: a nested repository with two commits. Returns their oids.'''
+    path.mkdir()
+    _git(path, 'init', '-q')
+    _git(path, 'config', 'user.email', 't@example.org')
+    _git(path, 'config', 'user.name', 'tester')
+    _git(path, 'config', 'commit.gpgsign', 'false')
+    oids = []
+    for version in ('1', '2'):
+        (path / 'file').write_text(version)
+        _git(path, 'add', '-A')
+        _git(path, 'commit', '-qm', version)
+        oids.append(_git(path, 'rev-parse', 'HEAD'))
+    return oids
+
+
+def _submodule_upgrade(repo):
+    '''Commit submodule `base`, then move it and change a file. Returns (parent, new oid).'''
+    old, new = _nested_repo(repo / 'base')
+    _git(repo / 'base', 'checkout', '-q', old)
+    _git(repo, 'add', '-A')
+    parent = _commit(repo, 'add submodule')
+    assert _git(repo, 'ls-tree', parent, '--', 'base').startswith('160000 commit')
+    _git(repo / 'base', 'checkout', '-q', new)
+    (repo / 'VERSION').write_text('2.0.0\n')
+    return parent, new
+
+
+def test_gitlink_update_is_a_supported_change(repo):
+    parent, new = _submodule_upgrade(repo)
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=parent)
+    gitlink = next(c for c in changes if c.path == 'base')
+    assert gitlink.is_gitlink and gitlink.gitlink_oid == new and gitlink.content is None
+    assert next(c for c in changes if c.path == 'VERSION').mode == '100644'
+
+
+def test_gitlink_commit_is_created_via_rest_with_exact_tree(repo, monkeypatch, tmp_path):
+    parent, new = _submodule_upgrade(repo)
+    _git(repo, 'add', '-A')
+    expected_tree = _git(repo, 'write-tree')
+    output = tmp_path / '.git' / 'github-output'
+    api = _GitRestApi(repo, branch_head=parent)
+    with api.patched():
+        _main(monkeypatch, parent, '--github-output', str(output))
+    new_head = api.refs['main']
+    assert _git(repo, 'rev-parse', f'{new_head}^{{tree}}') == expected_tree
+    assert _git(repo, 'rev-parse', f'{new_head}^') == parent
+    assert _git(repo, 'ls-tree', new_head, '--', 'base') == f'160000 commit {new}\tbase'
+    assert output.read_text() == f'commit-sha={new_head}\n'
+    # the branch only moves after the commit was checked
+    assert api.methods()[-3:] == [
+        ('POST', 'git/commits'), ('GET', 'git/refs/heads/main'), ('PATCH', 'git/refs/heads/main'),
+    ]
+
+
+def test_gitlink_addition_and_removal_via_rest(repo, monkeypatch):
+    initial = _head(repo)
+    # index-only gitlinks (no submodule checkout): commit without `git add -A`
+    _git(repo, 'update-index', '--add', '--cacheinfo', '160000', initial, 'old-sub')
+    _git(repo, 'commit', '-qm', 'add old-sub')
+    parent = _head(repo)
+    _git(repo, 'update-index', '--force-remove', '--', 'old-sub')
+    _git(repo, 'update-index', '--add', '--cacheinfo', '160000', parent, 'new-sub')
+    _git(repo, 'commit', '-qm', 'swap submodules')
+    source = _head(repo)
+    api = _GitRestApi(repo, branch_head=parent)
+    with api.patched():
+        _main(monkeypatch, parent, '--source-commit', source)
+    assert _git(repo, 'rev-parse', f'{api.refs["main"]}^{{tree}}') == \
+        _git(repo, 'rev-parse', f'{source}^{{tree}}')
+
+
+def test_gitlink_commit_preserves_executable_mode_and_binary_content(repo, monkeypatch):
+    (repo / 'script').write_text('#!/bin/sh\n')
+    (repo / 'script').chmod(0o755)
+    parent = _commit(repo, 'script')
+    (repo / 'script').write_text('#!/bin/sh\nexit 1\n')
+    (repo / 'bin').write_bytes(b'\xff\x00\r\n')
+    _git(repo, 'add', '-A')
+    _git(repo, 'update-index', '--add', '--cacheinfo', '160000', parent, 'base')
+    _git(repo, 'commit', '-qm', 'upgrade')
+    source = _head(repo)
+    api = _GitRestApi(repo, branch_head=parent)
+    with api.patched():
+        _main(monkeypatch, parent, '--source-commit', source)
+    assert _git(repo, 'rev-parse', f'{api.refs["main"]}^{{tree}}') == \
+        _git(repo, 'rev-parse', f'{source}^{{tree}}')
+
+
+@pytest.mark.parametrize('verification', [
+    {'verified': False, 'reason': 'unsigned'},
+    {'verified': True, 'reason': 'unknown_key'},
+    {},
+])
+def test_unsigned_rest_commit_never_moves_branch(repo, monkeypatch, tmp_path, verification):
+    parent, new = _submodule_upgrade(repo)
+    output = tmp_path / '.git' / 'github-output'
+    api = _GitRestApi(repo, branch_head=parent, verification=verification)
+    with api.patched():
+        with pytest.raises(RuntimeError, match='not GitHub-signed'):
+            _main(monkeypatch, parent, '--github-output', str(output))
+    assert api.refs['main'] == parent
+    assert not any(m == 'PATCH' for m, _ in api.methods())
+    assert not output.exists()
+
+
+def test_rest_tree_mismatch_never_moves_branch(repo, monkeypatch):
+    parent, new = _submodule_upgrade(repo)
+    changes, _ = sc.changes_and_tree_from_worktree(parent_sha=parent)
+    api = _GitRestApi(repo, branch_head=parent)
+    with api.patched():
+        with pytest.raises(RuntimeError, match='tree mismatch'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='main', expected_head_oid=parent,
+                headline='m', changes=changes, expected_tree_oid='0' * 40,
+            )
+    assert api.refs['main'] == parent
+    assert ('POST', 'git/commits') not in api.methods()
+
+
+def test_rest_refuses_to_move_branch_that_advanced(repo, monkeypatch):
+    parent, new = _submodule_upgrade(repo)
+    changes, tree = sc.changes_and_tree_from_worktree(parent_sha=parent)
+    foreign = _git(repo, 'commit-tree', f'{parent}^{{tree}}', '-p', parent, '-m', 'foreign')
+    api = _GitRestApi(repo, branch_head=parent, ref_moved_to=foreign)
+    with api.patched():
+        with pytest.raises(RuntimeError, match='expected'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='main', expected_head_oid=parent,
+                headline='m', changes=changes, expected_tree_oid=tree,
+            )
+    assert api.refs['main'] == foreign
+    assert not any(m == 'PATCH' for m, _ in api.methods())
+
+
+def test_rest_ref_update_adopts_ambiguously_applied_patch(repo, monkeypatch):
+    monkeypatch.setattr(sc.time, 'sleep', lambda *_: None)
+    parent, new = _submodule_upgrade(repo)
+    changes, tree = sc.changes_and_tree_from_worktree(parent_sha=parent)
+    api = _GitRestApi(repo, branch_head=parent)
+    # first PATCH is applied but times out, the retry is rejected
+    api.patch_responses = ['apply-then-timeout', _http_response(422)]
+    with api.patched():
+        oid = sc.create_signed_commit(
+            token='t', repository='o/r', branch='main', expected_head_oid=parent,
+            headline='m', changes=changes, expected_tree_oid=tree, body='details',
+        )
+    assert api.refs['main'] == oid
+    assert _git(repo, 'log', '-1', '--format=%B', oid) == 'm\n\ndetails'
+
+
+def test_rest_ref_update_rejection_without_prior_failure_raises(repo, monkeypatch):
+    parent, new = _submodule_upgrade(repo)
+    changes, tree = sc.changes_and_tree_from_worktree(parent_sha=parent)
+    api = _GitRestApi(repo, branch_head=parent)
+    api.patch_responses = [_http_response(422)]
+    with api.patched():
+        with pytest.raises(requests.exceptions.HTTPError, match='422'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='main', expected_head_oid=parent,
+                headline='m', changes=changes, expected_tree_oid=tree,
+            )
+    assert api.refs['main'] == parent
+
+
+@pytest.mark.parametrize('host,base', [
+    (None, 'https://api.github.com/repos/o/r/'),
+    ('github.com', 'https://api.github.com/repos/o/r/'),
+    ('github.example.org', 'https://github.example.org/api/v3/repos/o/r/'),
+])
+def test_rest_endpoint_defaults_and_ghes(host, base):
+    session = unittest.mock.Mock()
+    session.get.side_effect = RuntimeError('stop')
+    with _patch_api(session):
+        with pytest.raises(RuntimeError, match='stop'):
+            sc.create_signed_commit(
+                token='t', repository='o/r', branch='main', expected_head_oid='p',
+                headline='m', host=host,
+                changes=[sc.FileChange(path='base', mode='160000', gitlink_oid='a' * 40)],
+            )
+    assert session.get.call_args.args[0] == f'{base}git/commits/p'

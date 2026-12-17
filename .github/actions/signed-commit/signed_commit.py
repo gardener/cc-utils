@@ -7,7 +7,8 @@ helper used by the `signed-commit` composite-action.
 
 Computes exact Git-tree changes from an immutable `--source-commit`, or from the staged worktree
 (optionally restricted to `--paths`), against `--expected-head-oid`. Creates a GitHub-signed commit
-onto `--branch` via `createCommitOnBranch` and checks its tree. Supports a dry-run mode.
+onto `--branch` via `createCommitOnBranch` (or the REST Git Data API for submodule changes) and
+checks its tree.
 
 The GraphQL-logic is kept self-contained in this script (rather than importing `github.commit`)
 on purpose: this file is always loaded from the pinned action-ref via `GITHUB_ACTION_PATH`,
@@ -24,10 +25,15 @@ import os
 import subprocess
 import tempfile
 import time
+import urllib.parse
 
 import github
 import requests.exceptions
 
+
+_GITLINK_MODE = '160000'
+_MAX_ATTEMPTS = 5
+_RETRYABLE_STATUSES = frozenset((429, 502, 503, 504))
 
 _MUTATION = '''
 mutation ($input: CreateCommitOnBranchInput!) {
@@ -116,6 +122,14 @@ class FileChange:
     path: str
     content: bytes | None = None
     delete: bool = False
+    # Git mode (old mode for deletions). None means regular file.
+    mode: str | None = None
+    # submodule target commit, set instead of `content`
+    gitlink_oid: str | None = None
+
+    @property
+    def is_gitlink(self) -> bool:
+        return self.mode == _GITLINK_MODE
 
 
 @dataclasses.dataclass
@@ -178,7 +192,12 @@ def _tree_changes(
         path = next(tokens).decode('utf-8')
         # FileAddition has no mode. Existing regular files retain theirs, new files are 100644.
         # Do not turn symlinks/gitlinks into regular files or try to manufacture executable bits.
-        if new_mode == '000000':
+        # Gitlinks are committed via REST, whose tree entries carry an explicit mode.
+        if _GITLINK_MODE in (old_mode, new_mode):
+            # add, move or remove a submodule. Replacing a file with a submodule (or back) is not
+            # supported.
+            supported = {old_mode, new_mode} <= {'000000', _GITLINK_MODE}
+        elif new_mode == '000000':
             supported = old_mode in ('100644', '100755', '120000')
         elif old_mode == '000000':
             supported = new_mode == '100644'
@@ -234,30 +253,156 @@ def _prepare_changes(
     tree_changes = _tree_changes(parent_sha, tree_oid, paths)
     if paths:
         tree_oid = _restricted_tree(parent_sha, tree_changes)
-    changes = [
-        FileChange(path=c.path, delete=True) if c.new_mode == '000000' else
-        FileChange(path=c.path, content=_run_git_bytes('cat-file', 'blob', c.new_oid))
-        for c in tree_changes
-    ]
-    return changes, tree_oid
+
+    def to_file_change(c: _TreeChange) -> FileChange:
+        if c.new_mode == '000000':
+            return FileChange(path=c.path, delete=True, mode=c.old_mode)
+        if c.new_mode == _GITLINK_MODE:
+            return FileChange(path=c.path, mode=c.new_mode, gitlink_oid=c.new_oid)
+        return FileChange(
+            path=c.path,
+            content=_run_git_bytes('cat-file', 'blob', c.new_oid),
+            mode=c.new_mode,
+        )
+
+    return [to_file_change(c) for c in tree_changes], tree_oid
 
 
-def changes_from_worktree(
+def changes_and_tree_from_worktree(
     parent_sha: str,
     paths: list[str] | None=None,
-) -> list[FileChange]:
+) -> tuple[list[FileChange], str]:
     '''
     stages worktree-changes (including untracked files) and reads the resulting Git blobs.
     `paths` restricts both staging and the diff. Unrepresentable mode changes are rejected.
+    Returns the changes and the oid of the exact tree they produce on top of `parent_sha`.
     '''
-    changes, _ = _prepare_changes(parent_sha=parent_sha, paths=paths)
-    return changes
+    return _prepare_changes(parent_sha=parent_sha, paths=paths)
 
 
 def _graphql_endpoint(host: str | None) -> str:
     if not host or host == 'github.com':
         return 'https://api.github.com/graphql'
     return f'https://{host}/api/graphql'
+
+
+def _rest_api_base(host: str | None) -> str:
+    if not host or host == 'github.com':
+        return 'https://api.github.com'
+    return f'https://{host}/api/v3'
+
+
+def _request(session, method: str, url: str, *, json=None):
+    '''
+    sends a request with bounded exponential backoff on connection errors and gateway or throttling
+    statuses. Returns `(response, ambiguous_failure)`, the latter set if an earlier attempt may have
+    been applied server-side. The final response is returned unchecked.
+    '''
+    send = getattr(session, method.lower())
+    ambiguous_failure = False
+    for attempt in range(1, _MAX_ATTEMPTS + 1):
+        try:
+            response = send(url, json=json, timeout=(10, 60))
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError,
+        ) as e:
+            if attempt == _MAX_ATTEMPTS:
+                raise
+            reason = type(e).__name__
+        else:
+            # a retryable status is a response, not an exception
+            if response.status_code not in _RETRYABLE_STATUSES or attempt == _MAX_ATTEMPTS:
+                return response, ambiguous_failure
+            reason = f'HTTP {response.status_code}'
+        ambiguous_failure = True
+        backoff = 2 ** (attempt - 1)
+        print(f'{method} {url}: {reason} on attempt {attempt}/{_MAX_ATTEMPTS}; '
+              f'retrying in {backoff}s')
+        time.sleep(backoff)
+
+
+def _json(session, method: str, url: str, *, json=None) -> dict:
+    response, _ = _request(session, method, url, json=json)
+    response.raise_for_status()
+    return response.json()
+
+
+def _create_signed_commit_rest(
+    *,
+    session,
+    host: str | None,
+    repository: str,
+    branch: str,
+    expected_head_oid: str,
+    message: str,
+    changes: list[FileChange],
+    expected_tree_oid: str | None,
+) -> str:
+    '''
+    creates a commit via the REST Git Data API and fast-forwards `branch` to it. Used for submodule
+    changes, which createCommitOnBranch cannot express. Signature and tree are checked before the
+    branch moves, so an unsigned or unexpected commit is never published.
+    '''
+    api = f'{_rest_api_base(host)}/repos/{repository}'
+    ref_url = f'{api}/git/refs/heads/{urllib.parse.quote(branch, safe="/")}'
+
+    def tree_entry(change: FileChange) -> dict:
+        if change.delete:
+            sha = None
+        elif change.is_gitlink:
+            sha = change.gitlink_oid
+        else:
+            sha = _json(session, 'POST', f'{api}/git/blobs', json={
+                'content': base64.b64encode(change.content).decode('ascii'),
+                'encoding': 'base64',
+            })['sha']
+        return {
+            'path': change.path,
+            'mode': change.mode,
+            'type': 'commit' if change.is_gitlink else 'blob',
+            'sha': sha,
+        }
+
+    base_tree = _json(session, 'GET', f'{api}/git/commits/{expected_head_oid}')['tree']['sha']
+    tree = _json(session, 'POST', f'{api}/git/trees', json={
+        'base_tree': base_tree,
+        'tree': [tree_entry(c) for c in changes],
+    })['sha']
+    if expected_tree_oid is not None and tree != expected_tree_oid:
+        raise RuntimeError(f'REST-created tree mismatch: expected {expected_tree_oid}, got {tree}')
+
+    # GitHub only signs bot commits without custom author, committer or signature
+    commit = _json(session, 'POST', f'{api}/git/commits', json={
+        'message': message,
+        'tree': tree,
+        'parents': [expected_head_oid],
+    })
+    oid = commit['sha']
+    verification = commit.get('verification') or {}
+    if verification.get('verified') is not True or verification.get('reason') != 'valid':
+        raise RuntimeError(
+            f'REST-created commit {oid} is not GitHub-signed '
+            f'(verified={verification.get("verified")!r}, '
+            f'reason={verification.get("reason")!r}). Branch {repository}:{branch} is unchanged.'
+        )
+
+    # force=false only refuses non-fast-forwards. Require the exact head, like expectedHeadOid.
+    head = _json(session, 'GET', ref_url)['object']['sha']
+    if head != expected_head_oid:
+        raise RuntimeError(
+            f'branch {repository}:{branch} is at {head}, expected {expected_head_oid}; '
+            f'not moving it to signed commit {oid}'
+        )
+    response, ambiguous_failure = _request(
+        session, 'PATCH', ref_url, json={'sha': oid, 'force': False},
+    )
+    # an earlier attempt may already have moved the ref
+    if response.status_code >= 400 and ambiguous_failure:
+        if _json(session, 'GET', ref_url)['object']['sha'] == oid:
+            return oid
+    response.raise_for_status()
+    return oid
 
 
 def create_signed_commit(
@@ -282,9 +427,24 @@ def create_signed_commit(
     `expected_head_oid`) is created. This mirrors `git commit --allow-empty` and is needed for
     release-commits, which frequently carry no diff. If `expected_tree_oid` is given, the returned
     commit's tree must match it. The CLI always supplies the exact intended tree.
+
+    Changes containing submodule gitlinks are committed via `_create_signed_commit_rest`.
     '''
     if not changes and not allow_empty:
         raise ValueError('refusing to create a commit without any file-changes')
+
+    if any(c.is_gitlink for c in changes):
+        print('submodule changes - creating commit via REST Git Data API')
+        return _create_signed_commit_rest(
+            session=github.github_api(token=token).session,
+            host=host,
+            repository=repository,
+            branch=branch,
+            expected_head_oid=expected_head_oid,
+            message=f'{headline}\n\n{body}' if body else headline,
+            changes=changes,
+            expected_tree_oid=expected_tree_oid,
+        )
 
     additions = [
         {'path': c.path, 'contents': base64.b64encode(c.content).decode('ascii')}
@@ -310,53 +470,12 @@ def create_signed_commit(
     session = github.github_api(token=token).session
 
     # createCommitOnBranch signs server-side and can be slow or transiently fail under load.
-    # Retry over a bounded exponential backoff - expectedHeadOid guards against double-apply.
-    # Caveat: a gateway-timeout does not mean the mutation failed - GitHub may have applied it,
-    # in which case the retry fails with STALE_DATA (handled by recovery below). Two failure
-    # shapes must both be retried:
-    # connection errors (raised), and gateway/throttling statuses (429/502/503/504, returned as a
-    # normal response - without this a 504 slips past raise_for_status() and leaves the commit
-    # unsigned).
+    # expectedHeadOid guards retries against double-apply. A gateway-timeout does not mean the
+    # mutation failed. If it was applied, the retry fails with STALE_DATA (recovered below).
     endpoint = _graphql_endpoint(host)
-    max_attempts = 5
-    retryable_statuses = frozenset((429, 502, 503, 504))
-    response = None
-    ambiguous_failure = False
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = session.post(
-                endpoint,
-                json={'query': _MUTATION, 'variables': variables},
-                timeout=(10, 60),
-            )
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-        ) as e:
-            if attempt == max_attempts:
-                raise
-            ambiguous_failure = True
-            backoff = 2 ** (attempt - 1)
-            print(
-                f'createCommitOnBranch POST failed ({type(e).__name__}) on attempt '
-                f'{attempt}/{max_attempts}; retrying in {backoff}s'
-            )
-            time.sleep(backoff)
-            continue
-
-        # a retryable status is a successful POST, not an exception - retry in-loop, and on the
-        # final attempt fall through to raise_for_status() below.
-        if response.status_code in retryable_statuses and attempt < max_attempts:
-            ambiguous_failure = True
-            backoff = 2 ** (attempt - 1)
-            print(
-                f'createCommitOnBranch POST returned HTTP {response.status_code} on attempt '
-                f'{attempt}/{max_attempts}; retrying in {backoff}s'
-            )
-            time.sleep(backoff)
-            continue
-
-        break
+    response, ambiguous_failure = _request(
+        session, 'POST', endpoint, json={'query': _MUTATION, 'variables': variables},
+    )
 
     def recover():
         commit = _recover_applied_commit(
@@ -377,7 +496,7 @@ def create_signed_commit(
     commit = None
     # the final attempt may itself be an ambiguous gateway-error while an earlier (or this)
     # attempt was applied server-side - reconcile before raising.
-    if ambiguous_failure and response.status_code in retryable_statuses:
+    if ambiguous_failure and response.status_code in _RETRYABLE_STATUSES:
         commit = recover()
 
     if not commit:
@@ -438,7 +557,6 @@ def main():
         default='',
         help='newline-separated pathspecs to restrict the commit to',
     )
-    parser.add_argument('--dry-run', action='store_true')
     parser.add_argument(
         '--allow-empty',
         action='store_true',
@@ -456,17 +574,6 @@ def main():
     )
     if not changes and not parsed.allow_empty:
         print('no changes to commit - nothing to do')
-        return
-
-    if parsed.dry_run:
-        print(f'[dry-run] branch={parsed.branch} expected-head-oid={expected_head_oid}')
-        print(f'[dry-run] message={parsed.message!r}')
-        if not changes:
-            print('[dry-run]   (empty commit - no file-changes)')
-        for change in changes:
-            kind = 'delete' if change.delete else 'write'
-            size = 0 if change.delete else len(change.content)
-            print(f'[dry-run]   {kind}: {change.path} ({size} octets)')
         return
 
     host, _, _ = github.host_org_and_repo(repo_url=None)
