@@ -36,6 +36,20 @@ on:
           How to behave in case of validation-errors. Allowed values are:
           - fail     # mark pipeline as failed
           - continue # do not mark pipeline as failed (potentially run further jobs)
+      validate-access:
+        type: string
+        default: auto
+        description: |
+          Controls validation of artefact-accesses (i.e. whether referenced OCI-Images actually
+          exist in the target-registry). Allowed values are:
+          - auto # validate (`fail`) only if pushing was possible (`can-push`), else `skip`
+          - fail # always validate; fail the pipeline if a referenced artefact does not exist
+          - skip # never validate artefact-accesses
+
+          The default (`auto`) preserves the historic behaviour of only validating when the run
+          was able to push artefacts. Callers that do not push on certain events (e.g. `never` on
+          pull-requests) may set this to `skip` (typically conditionally) to avoid validating
+          artefacts that were intentionally not published.
       ocm-post-process:
         type: string
         default: component-cli
@@ -202,7 +216,7 @@ jobs:
           recursion-depth: 0
           validation-cfg: |
             schema: fail
-            access: ${{ steps.prep.outputs.can-push == 'true' && 'fail' || 'skip' }}
+            access: ${{ inputs.validate-access != 'auto' && inputs.validate-access || (steps.prep.outputs.can-push == 'true' && 'fail' || 'skip') }}
             artefact-uniqueness: fail
       - name: upload-component-descriptor-to-ocm-repository
         if: ${{ steps.prep.outputs.can-push == 'true' }}
