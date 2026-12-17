@@ -107,3 +107,44 @@ def test_sign_commit_rejects_no_changes(repo):
         sign_mod.sign_commit_onto_branch(
             repo_dir=str(repo), token='t', repository_full_name='o/r',
             branch='ci-abc', expected_head_oid=_head(repo), message='m')
+
+
+def test_sign_commit_passes_exact_expected_tree(repo, monkeypatch):
+    (repo / 'VERSION').write_text('2.0.0\n')
+    captured = {}
+    monkeypatch.setattr(
+        sign_mod.signed_commit, 'create_signed_commit',
+        lambda **kwargs: captured.update(kwargs) or 'signedsha',
+    )
+    sign_mod.sign_commit_onto_branch(
+        repo_dir=str(repo), token='t', repository_full_name='o/r',
+        branch='ci-abc', expected_head_oid=_head(repo), message='Upgrade x',
+    )
+    assert captured['expected_tree_oid'] == _git(repo, 'write-tree')
+
+
+def test_sign_commit_accepts_submodule_upgrade(repo, monkeypatch):
+    sub = repo / 'base'
+    _git(str(repo), 'init', '-q', str(sub))
+    for version in ('1', '2'):
+        (sub / 'file').write_text(version)
+        _git(sub, 'add', '-A')
+        _git(sub, '-c', 'user.email=t@example.org', '-c', 'user.name=t',
+             '-c', 'commit.gpgsign=false', 'commit', '-qm', version)
+    new = _git(sub, 'rev-parse', 'HEAD')
+    _git(sub, 'checkout', '-q', 'HEAD^')
+    _git(repo, 'add', '-A')
+    _git(repo, 'commit', '-qm', 'add submodule')
+    parent = _head(repo)
+    _git(sub, 'checkout', '-q', new)  # what a set_dependency_version callback does
+    captured = {}
+    monkeypatch.setattr(
+        sign_mod.signed_commit, 'create_signed_commit',
+        lambda **kwargs: captured.update(kwargs) or 'signedsha',
+    )
+    sign_mod.sign_commit_onto_branch(
+        repo_dir=str(repo), token='t', repository_full_name='o/r',
+        branch='ci-abc', expected_head_oid=parent, message='Upgrade base',
+    )
+    [change] = captured['changes']
+    assert change.path == 'base' and change.is_gitlink and change.gitlink_oid == new

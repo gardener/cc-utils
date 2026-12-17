@@ -45,7 +45,9 @@ def sign_commit_onto_branch(
     cwd = os.getcwd()
     os.chdir(repo_dir)
     try:
-        changes = signed_commit.changes_from_worktree(parent_sha=expected_head_oid)
+        changes, tree_oid = signed_commit.changes_and_tree_from_worktree(
+            parent_sha=expected_head_oid,
+        )
     finally:
         os.chdir(cwd)
 
@@ -62,5 +64,6 @@ def sign_commit_onto_branch(
         headline=headline,
         body=body,
         changes=changes,
+        expected_tree_oid=tree_oid,
         host=host,
     )
