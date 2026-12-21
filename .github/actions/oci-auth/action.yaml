@@ -69,7 +69,7 @@ runs:
         if [ -n '${{ inputs.gh-token }}' ]; then
           echo "::add-mask::${{ inputs.gh-token }}"
         fi
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@e752a759e2d28fa80302b6d736773741ae0e47e7
     - name: OCI Auth
       id: oci-auth
       shell: python
