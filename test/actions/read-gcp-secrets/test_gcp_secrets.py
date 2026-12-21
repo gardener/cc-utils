@@ -91,7 +91,6 @@ def test_extract():
 
 
 def test_extract_yaml():
-    pytest.importorskip('yaml')
     requests = gcp_secrets.parse_spec('p/creds field')
     assert gcp_secrets.extract(requests, {'s0': 'field: fake-value\n'}) == {'field': 'fake-value'}
 
@@ -174,7 +173,6 @@ def test_main_extract_non_ascii(tmp_path, monkeypatch):
 
 
 def test_extract_yaml_date():
-    pytest.importorskip('yaml')
     requests = gcp_secrets.parse_spec('p/creds expires')
     assert gcp_secrets.extract(requests, {'s0': 'expires: 2026-01-01\n'}) == {
         'expires': '2026-01-01',
@@ -186,7 +184,6 @@ def test_extract_yaml_date():
     '{not: [valid LeakCanary123',
 ])
 def test_extract_parse_error_does_not_leak(payload):
-    pytest.importorskip('yaml')
     requests = gcp_secrets.parse_spec('p/creds field')
     with pytest.raises(gcp_secrets.SpecError) as exc_info:
         gcp_secrets.extract(requests, {'s0': payload})

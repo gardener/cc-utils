@@ -14,6 +14,8 @@ import re
 import secrets as pysecrets
 import sys
 
+import yaml
+
 
 class SpecError(Exception):
     '''
@@ -129,13 +131,6 @@ def _parse_payload(payload: str, secret_ref: str):
         return json.loads(payload)
     except Exception:
         pass
-
-    try:
-        import yaml
-    except ImportError:
-        raise SpecError(
-            f'payload of {secret_ref} is not valid JSON (and PyYAML is not available)'
-        ) from None
 
     try:
         return yaml.safe_load(payload)
