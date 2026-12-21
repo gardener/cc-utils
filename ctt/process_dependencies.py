@@ -31,6 +31,7 @@ import sbom.inject as sbom_inject
 import sbom.s3 as sbom_s3
 import oci
 import oci.client
+import oci.digest
 import oci.model as om
 import oci.workarounds
 import ocm
@@ -68,9 +69,10 @@ class PruningMode(enum.StrEnum):
     corner-cases; use REPLICATE_ALL for a full replication at the cost of extra HEAD requests.
 
     FORCE_OVERWRITE_DESCRIPTORS behaves like REPLICATE_ALL for tree-traversal but additionally
-    overwrites component-descriptors even when they already exist in the target.  OCI artefacts
-    are still skipped when already present.  Useful when descriptor content must be refreshed
-    (e.g. after a reference-rewrite rule change) without re-pushing all images.
+    overwrites component-descriptors even when they already exist in the target. OCI artefacts
+    are skipped only after verifying equivalence to the source; transformed images are replicated
+    again. Useful when descriptor content must be refreshed (e.g. after a reference-rewrite rule
+    change) without re-pushing unchanged, unmodified images.
     '''
     PRUNE_SUBTREES = 'prune-subtrees'  # skip subtrees whose root descriptor exists in target
     REPLICATE_ALL = 'replicate-all'    # replicate full transitive closure unconditionally
@@ -197,13 +199,8 @@ class ProcessingPipeline:
             label=ctt_label,
         )
 
-        if manifest_blob_ref := oci_client.head_manifest(
-            image_reference=str(replication_resource_element.tgt_ref),
-            absent_ok=True,
-            accept=replication_mode.accept_header(),
-        ):
-            replication_resource_element.digest = manifest_blob_ref.digest
-
+        # Target existence does not establish equivalence to the source. Defer that check
+        # until execution, where all transformation options are available.
         return replication_resource_element
 
 
@@ -447,9 +444,78 @@ def determine_changed_components(
     yield component_descriptor
 
 
-uploaded_image_refs_to_digests = {}  # <ref>:<digest>
-uploaded_image_refs_to_ready_events = {}  # <ref>:<event> (set if digest is available)
+image_upload_locks = {}  # <target-ref>:<lock>
 upload_image_lock = threading.Lock()
+
+
+def _existing_target_digest(
+    replication_resource_element: ctt.model.ReplicationResourceElement,
+    oci_client: oci.client.Client,
+    replication_mode: oci.ReplicationMode,
+    platform_filter: collections.abc.Callable[[om.OciPlatform], bool] | None,
+    inject_ocm_coordinates_into_oci_manifests: bool,
+) -> str | None:
+    '''Reuse only byte-equivalent manifests, never a registry's claimed digest.
+
+    For transformations, reproduce the expected output via replication rather than trying
+    to infer it from either the original source digest or an existing target's headers.
+    '''
+    if (
+        replication_resource_element.remove_files
+        or replication_resource_element.remove_file_globs
+        or replication_resource_element.strip_manifest_attributes
+        or replication_resource_element.append_files
+        or platform_filter is not None
+        or inject_ocm_coordinates_into_oci_manifests
+        or replication_mode is oci.ReplicationMode.NORMALISE_TO_MULTIARCH
+    ):
+        return None
+
+    accept = replication_mode.accept_header()
+    target_response = oci_client.manifest_raw(
+        image_reference=replication_resource_element.tgt_ref,
+        absent_ok=True,
+        accept=accept,
+    )
+    if target_response is None:
+        return None
+    with target_response:
+        target_content = target_response.content
+
+    with oci_client.manifest_raw(
+        image_reference=replication_resource_element.src_ref,
+        accept=accept,
+    ) as source_response:
+        source_content = source_response.content
+
+    # Legacy manifests need conversion, even when the original bytes happen to match.
+    if json.loads(source_content)['schemaVersion'] != 2:
+        return None
+
+    if (
+        (source_digest := replication_resource_element.source.digest)
+        and source_digest.normalisationAlgorithm == ocm.NormalisationAlgorithm.OCI_ARTIFACT_DIGEST
+    ):
+        algorithm = {'SHA-256': 'sha256', 'SHA-512': 'sha512'}.get(
+            source_digest.hashAlgorithm.upper(),
+        )
+        if algorithm is None:
+            raise ValueError(
+                f'Unsupported OCI artifact hash algorithm: {source_digest.hashAlgorithm}'
+            )
+        source_verifier = oci.digest.DigestVerifier(
+            f'{algorithm}:{source_digest.value}', replication_resource_element.src_ref,
+        )
+        source_verifier.update(source_content)
+        source_verifier.verify()
+
+    expected_digest = f'sha256:{hashlib.sha256(source_content).hexdigest()}'
+    target_verifier = oci.digest.DigestVerifier(
+        expected_digest, replication_resource_element.tgt_ref,
+    )
+    target_verifier.update(target_content)
+    target_verifier.verify()
+    return expected_digest
 
 
 # uploads a single OCI artifact and returns the content digest
@@ -461,32 +527,45 @@ def process_upload_request(
     inject_ocm_coordinates_into_oci_manifests: bool=False,
     processing_mode: ProcessingMode=ProcessingMode.REGULAR,
 ) -> str:
+    # Serialize writes to a shared target, but never reuse a target-only cached digest:
+    # different rules or sources can produce different content for the same target ref.
+    tgt_ref = replication_resource_element.tgt_ref
+    with upload_image_lock:
+        target_lock = image_upload_locks.setdefault(tgt_ref, threading.Lock())
+    with target_lock:
+        return _process_upload_request(
+            replication_resource_element=replication_resource_element,
+            oci_client=oci_client,
+            replication_mode=replication_mode,
+            platform_filter=platform_filter,
+            inject_ocm_coordinates_into_oci_manifests=inject_ocm_coordinates_into_oci_manifests,
+            processing_mode=processing_mode,
+        )
+
+
+def _process_upload_request(
+    replication_resource_element: ctt.model.ReplicationResourceElement,
+    oci_client: oci.client.Client,
+    replication_mode: oci.ReplicationMode,
+    platform_filter: collections.abc.Callable[[om.OciPlatform], bool] | None,
+    inject_ocm_coordinates_into_oci_manifests: bool,
+    processing_mode: ProcessingMode,
+) -> str:
     src_ref = replication_resource_element.src_ref
     tgt_ref = replication_resource_element.tgt_ref
 
-    if replication_resource_element.digest:
-        logger.debug(f'{tgt_ref=} exists - skipping upload')
-        return replication_resource_element.digest
+    if processing_mode is ProcessingMode.DRY_RUN:
+        return 'sha256:<dummy-digest>'
 
-    # if event is present, upload might still be in progress (done if event is "set")
-    with upload_image_lock:
-        if tgt_ref in uploaded_image_refs_to_ready_events:
-            upload_done_event = uploaded_image_refs_to_ready_events[tgt_ref]
-            wait_for_upload = True
-        else:
-            upload_done_event = threading.Event()
-            uploaded_image_refs_to_ready_events[tgt_ref] = upload_done_event
-            wait_for_upload = False
-
-    if wait_for_upload:
-        upload_done_event.wait()
-
-    if tgt_ref in uploaded_image_refs_to_digests:  # digest already present
-        logger.info(f'{tgt_ref=} - was already uploaded by another rule - skipping')
-        return uploaded_image_refs_to_digests[tgt_ref]
-
-    # most common case: tgt has not yet been processed - process and afterwards signal
-    # other threads waiting for upload result that result is ready by setting the event
+    if existing_digest := _existing_target_digest(
+        replication_resource_element=replication_resource_element,
+        oci_client=oci_client,
+        replication_mode=replication_mode,
+        platform_filter=platform_filter,
+        inject_ocm_coordinates_into_oci_manifests=inject_ocm_coordinates_into_oci_manifests,
+    ):
+        logger.debug(f'{tgt_ref=} matches source - skipping upload')
+        return existing_digest
 
     remove_files = replication_resource_element.remove_files
     remove_file_globs = replication_resource_element.remove_file_globs
@@ -512,12 +591,6 @@ def process_upload_request(
         oci_manifest_annotations = None
 
     logger.debug(f'{oci_manifest_annotations=}')
-
-    if processing_mode is ProcessingMode.DRY_RUN:
-        manifest_digest = '<dummy-digest>'
-        uploaded_image_refs_to_digests[tgt_ref] = f'sha256:{manifest_digest}'
-        upload_done_event.set()
-        return f'sha256:{manifest_digest}'
 
     try:
         _, patched_tgt_ref, raw_manifest = ctt.oci_util.filter_image(
@@ -547,8 +620,6 @@ def process_upload_request(
         logger.info(f'finished processing {src_ref=} -> {tgt_ref=}')
 
     manifest_digest = hashlib.sha256(raw_manifest).hexdigest()
-    uploaded_image_refs_to_digests[tgt_ref] = f'sha256:{manifest_digest}'
-    upload_done_event.set()
     return f'sha256:{manifest_digest}'
 
 
@@ -879,16 +950,20 @@ def process_replication_plan_step(
             for extra_tag in extra_tags:
                 push_target = f'{target_repo}:{extra_tag}'
 
-                manifest_blobref = oci_client.head_manifest(
+                existing_manifest = oci_client.manifest_raw(
                     image_reference=push_target,
                     absent_ok=True,
                     accept=replication_mode.accept_header(),
                 )
-                if manifest_blobref and manifest_blobref.digest == oci_manifest_digest:
-                    logger.info(
-                      f'skipping {push_target=}: already present {oci_manifest_digest=}'
-                    )
-                    continue
+                if existing_manifest is not None:
+                    with existing_manifest:
+                        existing_hash = hashlib.sha256(existing_manifest.content).hexdigest()
+                        existing_digest = f'sha256:{existing_hash}'
+                    if existing_digest == oci_manifest_digest:
+                        logger.info(
+                            f'skipping {push_target=}: already present {oci_manifest_digest=}'
+                        )
+                        continue
                 try:
                     oci_client.put_manifest(
                         image_reference=push_target,
