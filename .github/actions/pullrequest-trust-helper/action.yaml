@@ -43,7 +43,7 @@ runs:
         if [ -n '${{ inputs.github-token }}' ]; then
           echo "::add-mask::${{ inputs.github-token }}"
         fi
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@e752a759e2d28fa80302b6d736773741ae0e47e7
     - name: check-event
       id: check
       shell: python
