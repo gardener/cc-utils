@@ -92,8 +92,8 @@ def test_extract():
 
 def test_extract_yaml():
     pytest.importorskip('yaml')
-    requests = gcp_secrets.parse_spec('p/creds password')
-    assert gcp_secrets.extract(requests, {'s0': 'password: s3cr3t\n'}) == {'password': 's3cr3t'}
+    requests = gcp_secrets.parse_spec('p/creds field')
+    assert gcp_secrets.extract(requests, {'s0': 'field: fake-value\n'}) == {'field': 'fake-value'}
 
 
 def test_extract_missing_field():
@@ -115,24 +115,24 @@ def test_main_extract(tmp_path, monkeypatch, capsys):
     env = tmp_path / 'env'
     monkeypatch.setenv('GITHUB_OUTPUT', str(out))
     monkeypatch.setenv('GITHUB_ENV', str(env))
-    monkeypatch.setenv('SECRETS_SPEC', 'p/creds password | PW; p/key')
-    monkeypatch.setenv('FETCHED', json.dumps({'s0': '{"password": "s3cr3t"}', 's1': 'key1\nkey2'}))
+    monkeypatch.setenv('SECRETS_SPEC', 'p/creds field | FIELD; p/key')
+    monkeypatch.setenv('FETCHED', json.dumps({'s0': '{"field": "fake-value"}', 's1': 'key1\nkey2'}))
     monkeypatch.delenv('EXPORT_ENV', raising=False)  # defaults to true
 
     gcp_secrets.main_extract()
 
     stdout = capsys.readouterr().out
-    assert '::add-mask::s3cr3t' in stdout
+    assert '::add-mask::fake-value' in stdout
     assert '::add-mask::key1' in stdout
     assert '::add-mask::key2' in stdout
 
     env_content = env.read_text()
-    assert 'PW<<' in env_content
+    assert 'FIELD<<' in env_content
     assert 'key<<' in env_content
     assert '\nkey1\nkey2\n' in env_content
 
     out_content = out.read_text()
-    assert json.dumps({'PW': 's3cr3t', 'key': 'key1\nkey2'}) in out_content
+    assert json.dumps({'FIELD': 'fake-value', 'key': 'key1\nkey2'}) in out_content
 
 
 def test_main_extract_no_export(tmp_path, monkeypatch):
@@ -182,40 +182,40 @@ def test_extract_yaml_date():
 
 
 @pytest.mark.parametrize('payload', [
-    'password: !!int SensitiveToken123\n',  # PyYAML raises ValueError quoting the value
-    '{not: [valid SensitiveToken123',
+    'field: !!int LeakCanary123\n',  # PyYAML raises ValueError quoting the value
+    '{not: [valid LeakCanary123',
 ])
 def test_extract_parse_error_does_not_leak(payload):
     pytest.importorskip('yaml')
-    requests = gcp_secrets.parse_spec('p/creds password')
+    requests = gcp_secrets.parse_spec('p/creds field')
     with pytest.raises(gcp_secrets.SpecError) as exc_info:
         gcp_secrets.extract(requests, {'s0': payload})
-    assert 'SensitiveToken123' not in str(exc_info.value)
+    assert 'LeakCanary123' not in str(exc_info.value)
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__suppress_context__
 
 
 def test_main_does_not_leak_unexpected_errors(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv('GITHUB_OUTPUT', str(tmp_path / 'out'))
-    monkeypatch.setenv('SECRETS_SPEC', 'p/creds password')
-    monkeypatch.setenv('FETCHED', json.dumps({'s0': '{"password": "SensitiveToken123"}'}))
+    monkeypatch.setenv('SECRETS_SPEC', 'p/creds field')
+    monkeypatch.setenv('FETCHED', json.dumps({'s0': '{"field": "LeakCanary123"}'}))
 
     def boom(**kwargs):
-        raise ValueError('SensitiveToken123')
+        raise ValueError('LeakCanary123')
     monkeypatch.setattr(gcp_secrets, 'extract', boom)
 
     with pytest.raises(SystemExit):
         gcp_secrets.main('extract')
 
     captured = capsys.readouterr()
-    assert 'SensitiveToken123' not in captured.out + captured.err
+    assert 'LeakCanary123' not in captured.out + captured.err
     assert '::error::unexpected ValueError' in captured.out
 
 
 def test_main_reports_spec_errors(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv('GITHUB_OUTPUT', str(tmp_path / 'out'))
     monkeypatch.setenv('SECRETS_SPEC', 'p/creds missing')
-    monkeypatch.setenv('FETCHED', json.dumps({'s0': '{"password": "x"}'}))
+    monkeypatch.setenv('FETCHED', json.dumps({'s0': '{"field": "x"}'}))
 
     with pytest.raises(SystemExit):
         gcp_secrets.main('extract')
