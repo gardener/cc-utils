@@ -1,0 +1,95 @@
+name: Read Secrets from GCP Secret Manager
+description: |
+  Reads secrets from GCP Secret Manager and extracts fields from JSON or YAML payloads, like
+  `hashicorp/vault-action` does for Vault. Wraps
+  `google-github-actions/get-secretmanager-secrets`, which only returns whole payloads.
+
+  Authenticates if `gcp-workload-identity-provider` is passed (requires `id-token: write`),
+  otherwise uses credentials from a preceding auth step. All values are masked.
+
+  example:
+  ```
+  - uses: gardener/cc-utils/.github/actions/read-gcp-secrets@master
+    id: secrets
+    with:
+      gcp-workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      gcp-service-account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      secrets: |
+        my-project/sci-backup username | SCI_USERNAME ;
+        my-project/sci-backup password | SCI_PASSWORD ;
+        my-project/kubeconfig | KUBECONFIG_CONTENT
+  - run: ./do-something.sh  # $SCI_USERNAME etc. are set
+  ```
+
+inputs:
+  secrets:
+    required: true
+    description: |
+      Entries of the form `<secret-ref> [<field-path>] [| <name>]`, separated by newlines or `;`.
+
+      - `secret-ref`: `<project>/<secret>[/<version>]` or
+        `projects/<project>/secrets/<secret>/versions/<version>`
+      - `field-path`: dot-separated path into the payload (e.g. `items.0.name`). Non-string
+        values are returned as JSON. If omitted, the raw payload is returned.
+      - `name`: env-var name (and key in `secrets`-output). Defaults to the last `field-path`
+        element, or to the secret's name
+  export-env:
+    required: false
+    default: 'true'
+    description: |
+      Export each value as env-var `<name>` to all subsequent steps of the job.
+  min-mask-length:
+    required: false
+    default: '4'
+    description: |
+      Minimum line length for a value to be masked. Each line of a value is masked separately,
+      very short masks (e.g. `{`) make logs unreadable. Also passed to
+      `google-github-actions/get-secretmanager-secrets`.
+  gcp-workload-identity-provider:
+    required: false
+    description: |
+      Workload-Identity-Provider to authenticate with. Omit if already authenticated.
+  gcp-service-account:
+    required: false
+    description: |
+      GCP service-account (email) to impersonate.
+
+outputs:
+  secrets:
+    description: |
+      JSON-object mapping each `name` to its value, for use with `export-env: false`. Access via
+      `fromJSON(steps.<id>.outputs.secrets).<name>`.
+    value: ${{ steps.extract.outputs.secrets }}
+
+runs:
+  using: composite
+  steps:
+    - name: preprocess
+      id: preprocess
+      shell: bash
+      env:
+        SECRETS_SPEC: ${{ inputs.secrets }}
+      run: |
+        python3 "${GITHUB_ACTION_PATH}/gcp_secrets.py" preprocess
+    - name: auth-to-gcp
+      if: ${{ inputs.gcp-workload-identity-provider != '' }}
+      uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+      with:
+        workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
+        service_account: ${{ inputs.gcp-service-account }}
+    - name: fetch-secrets
+      id: fetch
+      uses: google-github-actions/get-secretmanager-secrets@bc9c54b29fdffb8a47776820a7d26e77b379d262 # v3.0.0
+      with:
+        secrets: ${{ steps.preprocess.outputs.fetch-spec }}
+        min_mask_length: ${{ inputs.min-mask-length }}
+    - name: extract-fields
+      id: extract
+      shell: bash
+      env:
+        SECRETS_SPEC: ${{ inputs.secrets }}
+        FETCHED: ${{ toJSON(steps.fetch.outputs) }}
+        EXPORT_ENV: ${{ inputs.export-env }}
+        MIN_MASK_LENGTH: ${{ inputs.min-mask-length }}
+      run: |
+        python3 "${GITHUB_ACTION_PATH}/gcp_secrets.py" extract
