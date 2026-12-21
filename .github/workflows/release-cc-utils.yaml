@@ -43,7 +43,7 @@ jobs:
     outputs:
       signed-digest: ${{ steps.sign.outputs.commit-sha }}
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@417f22681ed2bafb6f4434bd7f04efb5b3f9b92d
         id: checkout
         with:
           fetch-depth: 0  # import-commit rebases onto the captured commit's parent
@@ -52,7 +52,7 @@ jobs:
           github-auth-token-permissions: |
             contents: write
       - name: import-release-commit
-        uses: gardener/cc-utils/.github/actions/import-commit@master
+        uses: gardener/cc-utils/.github/actions/import-commit@2f2284107cd0712341afdec628ca3130b42ebe38
         with:
           commit-objects-artefact: release-commit-objects
           after-import: rebase
@@ -84,7 +84,7 @@ jobs:
           echo "source-commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
       - name: sign-release-commit
         id: sign
-        uses: gardener/cc-utils/.github/actions/signed-commit@master
+        uses: gardener/cc-utils/.github/actions/signed-commit@8d870188c2eb21da9f46affaa0f5f13714d96919
         with:
           token: ${{ steps.checkout.outputs.token }}
           # let the action own a throwaway signing-branch; it also fetches+resets HEAD onto the
@@ -98,7 +98,7 @@ jobs:
           # release-commits often have no diff - still sign an empty commit (as `git commit --allow-empty` did)
           allow-empty: 'true'
       - name: capture-signed-release-commit
-        uses: gardener/cc-utils/.github/actions/capture-commit@master
+        uses: gardener/cc-utils/.github/actions/capture-commit@2f1db5cb16ad82fdb8ff96050d82421dc1185839
         with:
           timestamp-reference: /tmp/timestamp-ref
           to-artefact: signed-release-commit-objects
@@ -151,7 +151,7 @@ jobs:
       id-token: write
     steps:
       - name: Retrieve Distribution Packages
-        uses: gardener/cc-utils/.github/actions/download-artifact@master
+        uses: gardener/cc-utils/.github/actions/download-artifact@e752a759e2d28fa80302b6d736773741ae0e47e7
         with:
           name: distribution-packages
           path: /tmp/dist
