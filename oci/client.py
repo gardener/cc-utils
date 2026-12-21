@@ -24,6 +24,7 @@ import www_authenticate
 
 import oci.auth as oa
 import oci.aws
+import oci.digest
 import oci.model as om
 import oci.util
 
@@ -1050,6 +1051,10 @@ class Client:
         accept: str=None,
     ):
         image_reference = om.OciImageReference.to_image_ref(image_reference)
+        verifier = (
+            oci.digest.DigestVerifier(image_reference.tag, image_reference)
+            if image_reference.has_digest_tag else None
+        )
 
         scope = _scope(image_reference=image_reference, action='pull')
 
@@ -1076,6 +1081,15 @@ class Client:
                     return None
                 raise om.OciImageNotFoundException(he) from he
             raise he
+
+        if verifier:
+            # Manifests are small and requests has already buffered this response.
+            verifier.update(res.content)
+            try:
+                verifier.verify()
+            except oci.digest.DigestMismatchError:
+                res.close()
+                raise
 
         return res
 
@@ -1195,6 +1209,7 @@ class Client:
 
         if `absent_ok` is truthy, `None` is returned in case the requested manifest does not
         exist; otherwise, requests.exceptions.HTTPError is raised in this case.
+        Only HTTP 404 is treated as absence; all other HTTP errors are propagated.
 
         To retrieve the actual manifest, use `self.manifest` or `self.manifest_raw`
         '''
@@ -1218,8 +1233,10 @@ class Client:
             raise_for_status=not absent_ok,
             warn_if_not_ok=not absent_ok,
         )
-        if not res.ok and absent_ok:
+        if res.status_code == 404 and absent_ok:
+            res.close()
             return None
+        res.raise_for_status()
 
         headers = res.headers
 
@@ -1241,15 +1258,14 @@ class Client:
         accept: str=None,
     ):
         image_reference = om.OciImageReference.to_image_ref(image_reference)
+        manifest_content = self.manifest_raw(
+            image_reference=image_reference,
+            accept=accept,
+        ).content
         if image_reference.has_digest_tag:
+            # manifest_raw verified the bytes against the requested digest.
             return str(image_reference)
-
-        manifest_hash_digest = hashlib.sha256(
-            self.manifest_raw(
-                image_reference=image_reference,
-                accept=accept,
-            ).content
-        ).hexdigest()
+        manifest_hash_digest = hashlib.sha256(manifest_content).hexdigest()
 
         prefix = image_reference.ref_without_tag
 
@@ -1576,7 +1592,13 @@ class Client:
         absent_ok=False,
         warn_if_not_ok=True,
     ) -> requests.models.Response:
+        '''Return a verified blob. Large downloads are spooled to disk before returning.
+
+        `stream` controls the HTTP download; neither raw nor iter_content exposes unverified bytes.
+        Close the response after use to release its temporary storage.
+        '''
         image_reference = om.OciImageReference(image_reference)
+        verifier = oci.digest.DigestVerifier(digest, image_reference)
 
         scope = _scope(image_reference=image_reference, action='pull')
 
@@ -1591,10 +1613,11 @@ class Client:
         )
 
         if absent_ok and res.status_code == requests.codes.NOT_FOUND: # noqa
+            res.close()
             return None
         res.raise_for_status()
 
-        return res
+        return oci.digest.verify_response(res, verifier)
 
     def head_blob(
         self,
