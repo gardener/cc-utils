@@ -130,12 +130,12 @@ def _parse_payload(payload: str, secret_ref: str):
     try:
         return json.loads(payload)
     except Exception:
-        pass
-
-    try:
-        return yaml.safe_load(payload)
-    except Exception:
-        raise SpecError(f'payload of {secret_ref} is neither valid JSON nor YAML') from None
+        try:
+            return yaml.safe_load(payload)
+        except Exception:
+            raise SpecError(
+                f'payload of {secret_ref} is neither valid JSON nor YAML'
+            ) from None
 
 
 def _stringify(value) -> str:
