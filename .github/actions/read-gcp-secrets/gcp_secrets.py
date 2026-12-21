@@ -15,6 +15,12 @@ import secrets as pysecrets
 import sys
 
 
+class SpecError(Exception):
+    '''
+    raised for invalid specs or payloads. Messages must never contain secret values.
+    '''
+
+
 @dataclasses.dataclass(frozen=True)
 class SecretRequest:
     secret_ref: str
@@ -37,13 +43,13 @@ def _validate_secret_ref(secret_ref: str):
         if len(parts) not in (4, 6) or parts[2] != 'secrets' or (
             len(parts) == 6 and parts[4] != 'versions'
         ):
-            raise ValueError(f'invalid secret-ref: {secret_ref!r}')
+            raise SpecError(f'invalid secret-ref: {secret_ref!r}')
     elif len(parts) not in (2, 3):
-        raise ValueError(
+        raise SpecError(
             f'invalid secret-ref: {secret_ref!r} (expected <project>/<secret>[/<version>])'
         )
     if not all(parts):
-        raise ValueError(f'invalid secret-ref (empty segment): {secret_ref!r}')
+        raise SpecError(f'invalid secret-ref (empty segment): {secret_ref!r}')
 
 
 def parse_spec(spec: str) -> list[SecretRequest]:
@@ -58,7 +64,7 @@ def parse_spec(spec: str) -> list[SecretRequest]:
         if '|' in entry:
             selector, name = (part.strip() for part in entry.split('|', 1))
             if not name:
-                raise ValueError(f'empty name in entry: {entry!r}')
+                raise SpecError(f'empty name in entry: {entry!r}')
         else:
             selector, name = entry, None
 
@@ -68,7 +74,7 @@ def parse_spec(spec: str) -> list[SecretRequest]:
         elif len(tokens) == 2:
             secret_ref, field = tokens
         else:
-            raise ValueError(
+            raise SpecError(
                 f'invalid entry: {entry!r} (expected `<secret-ref> [<field>] [| <name>]`)'
             )
 
@@ -76,24 +82,24 @@ def parse_spec(spec: str) -> list[SecretRequest]:
 
         field_path = tuple(field.split('.')) if field else ()
         if not all(field_path):
-            raise ValueError(f'invalid field-path in entry: {entry!r}')
+            raise SpecError(f'invalid field-path in entry: {entry!r}')
 
         if not name:
             name = field_path[-1] if field_path else _secret_name(secret_ref)
 
         if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*', name):
-            raise ValueError(
+            raise SpecError(
                 f'invalid name {name!r} in entry: {entry!r} '
                 '(allowed: letters, digits, `_` and `-`, must not start with a digit)'
             )
         if name in names:
-            raise ValueError(f'duplicate name: {name!r}')
+            raise SpecError(f'duplicate name: {name!r}')
         names.add(name)
 
         requests.append(SecretRequest(secret_ref=secret_ref, field_path=field_path, name=name))
 
     if not requests:
-        raise ValueError('no secrets requested')
+        raise SpecError('no secrets requested')
 
     return requests
 
@@ -117,23 +123,24 @@ def fetch_spec(requests: list[SecretRequest]) -> str:
 
 
 def _parse_payload(payload: str, secret_ref: str):
+    # parser exceptions may quote the payload (e.g. ValueError for `!!int <token>` in YAML),
+    # so they are never chained or printed
     try:
         return json.loads(payload)
-    except json.JSONDecodeError:
+    except Exception:
         pass
 
     try:
         import yaml
     except ImportError:
-        raise ValueError(
+        raise SpecError(
             f'payload of {secret_ref} is not valid JSON (and PyYAML is not available)'
         ) from None
 
     try:
         return yaml.safe_load(payload)
-    except yaml.YAMLError:
-        # do not chain, the YAMLError may quote the payload
-        raise ValueError(f'payload of {secret_ref} is neither valid JSON nor YAML') from None
+    except Exception:
+        raise SpecError(f'payload of {secret_ref} is neither valid JSON nor YAML') from None
 
 
 def _stringify(value) -> str:
@@ -159,7 +166,7 @@ def extract(
     for request in requests:
         fetch_id = ids[request.secret_ref]
         if fetch_id not in payloads:
-            raise ValueError(f'secret {request.secret_ref} was not fetched')
+            raise SpecError(f'secret {request.secret_ref} was not fetched')
         payload = payloads[fetch_id]
 
         if not request.field_path:
@@ -177,7 +184,7 @@ def extract(
                 value = value[int(key)]
             else:
                 path = '.'.join(request.field_path[:idx + 1])
-                raise ValueError(f'field {path!r} not found in {request.secret_ref}')
+                raise SpecError(f'field {path!r} not found in {request.secret_ref}')
 
         result[request.name] = _stringify(value)
 
@@ -213,11 +220,7 @@ def main_extract():
     export_env = os.environ.get('EXPORT_ENV', 'true').lower() != 'false'
     min_mask_length = int(os.environ.get('MIN_MASK_LENGTH') or 4)
 
-    try:
-        values = extract(requests=requests, payloads=payloads)
-    except ValueError as ve:
-        print(f'::error::{ve}')
-        sys.exit(1)
+    values = extract(requests=requests, payloads=payloads)
 
     for value in values.values():
         mask(value, min_mask_length=min_mask_length)
@@ -231,8 +234,20 @@ def main_extract():
     print(f'read {len(values)} value(s): {", ".join(values)}')
 
 
+def main(mode: str):
+    try:
+        {
+            'preprocess': main_preprocess,
+            'extract': main_extract,
+        }[mode]()
+    except SpecError as se:
+        print(f'::error::{se}')
+        sys.exit(1)
+    except Exception as e:
+        # neither message nor traceback, both may contain secret values
+        print(f'::error::unexpected {type(e).__name__} (details suppressed)')
+        sys.exit(1)
+
+
 if __name__ == '__main__':
-    {
-        'preprocess': main_preprocess,
-        'extract': main_extract,
-    }[sys.argv[1]]()
+    main(sys.argv[1])
