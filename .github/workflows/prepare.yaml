@@ -197,6 +197,7 @@ jobs:
     environment: ${{ inputs.github-environment }}
     runs-on: ${{ inputs.github-runs-on || vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
     permissions:
+      contents: read
       id-token: write
     outputs:
       ocm-repository: ${{ steps.params.outputs.ocm-repository }}
@@ -224,7 +225,8 @@ jobs:
         with:
           fetch-depth: ${{ inputs.checkout-fetch-depth }}
           submodules: ${{ inputs.checkout-submodules }}
-          token-server: ${{ vars.FEDERATED_GITHUB_ACCESS_TOKEN_SERVER }}
+          # Regular PR builds use GITHUB_TOKEN, not privileged federated credentials.
+          token-server: ${{ github.event_name != 'pull_request' && vars.FEDERATED_GITHUB_ACCESS_TOKEN_SERVER || '' }}
       - name: preprocess-params
         id: pre
         run: |

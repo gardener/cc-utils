@@ -27,6 +27,7 @@ jobs:
   prepare:
     uses: ./.github/workflows/prepare.yaml
     permissions:
+      contents: read
       id-token: write
     with:
       mode: ${{ inputs.mode }}
