@@ -799,10 +799,11 @@ runs:
 
         # application/yaml is (since 2024) a registered mimetype
         # https://www.iana.org/assignments/media-types/media-types.xhtml
-        gh_release.upload_asset(
-          content_type='application/yaml',
+        github.release.upload_asset(
+          release=gh_release,
+          path='/tmp/component-descriptor.yaml',
           name='component-descriptor.yaml',
-          asset=open('/tmp/component-descriptor.yaml'),
+          content_type='application/yaml',
         )
 
         with open('/tmp/component-descriptor.yaml') as f:
@@ -823,13 +824,12 @@ runs:
             mime_type = access.mediaType
 
           print(f'Uploading {asset=} as github-release-asset')
-          fh = open(path, 'rb')
-          gh_release.upload_asset(
-            content_type=mime_type,
+          github.release.upload_asset(
+            release=gh_release,
+            path=path,
             name=asset.name,
-            asset=fh,
+            content_type=mime_type,
           )
-          fh.close() # as execution will end on errors, it should be okay to not guard against that
 
         # all assets uploaded successfully -> publish the release. With
         # immutable-releases enabled, this seals the release (incl. its now
