@@ -3,8 +3,13 @@ utils wrapping github3.py's relase-API
 '''
 
 import collections.abc as typehints
+import hashlib
 import logging
+import os
+import tempfile
+import time
 
+import github3.exceptions
 import github3.repos
 import github3.repos.release
 
@@ -75,6 +80,110 @@ def find_draft_release(
             continue
         if release.name == name:
             return release
+
+
+def _sha256_digest(path: str) -> str:
+    sha256 = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while chunk := f.read(1024 * 1024):
+            sha256.update(chunk)
+    return f'sha256:{sha256.hexdigest()}'
+
+
+def _find_asset(
+    release: github3.repos.release.Release,
+    name: str,
+) -> github3.repos.release.Asset | None:
+    for asset in release.assets():
+        if asset.name == name:
+            return asset
+    return None
+
+
+def _asset_matches(
+    asset: github3.repos.release.Asset,
+    size: int,
+    digest: str,
+) -> bool:
+    raw = asset.as_dict()
+    if raw.get('state') != 'uploaded':
+        return False
+    if raw.get('size') != size:
+        return False
+    if remote_digest := raw.get('digest'):
+        return remote_digest == digest
+
+    # GHES may not report a digest
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        if not (downloaded := asset.download(path=os.path.join(tmp_dir, asset.name))):
+            return False
+        return _sha256_digest(downloaded) == digest
+
+
+def upload_asset(
+    release: github3.repos.release.Release,
+    path: str,
+    name: str,
+    content_type: str,
+    read_timeout: float=600,
+    retries: int=3,
+    retry_interval: float=10,
+) -> github3.repos.release.Asset:
+    '''
+    uploads `path` as release-asset `name`, retrying on timeouts and server-errors.
+
+    github3.py's default read-timeout (10s) is too short for large assets, so it is raised
+    during the upload. Before each attempt, an existing asset of the same name is returned if
+    it matches the local file, or deleted otherwise.
+    '''
+    size = os.path.getsize(path)
+    digest = _sha256_digest(path)
+
+    def present_asset() -> github3.repos.release.Asset | None:
+        if not (asset := _find_asset(release=release, name=name)):
+            return None
+        if _asset_matches(asset=asset, size=size, digest=digest):
+            logger.info(f'{name=} is already present on release, skipping upload')
+            return asset
+
+        logger.warning(
+            f'{name=} is present on release, but does not match local file '
+            f'({asset.as_dict().get("state")=}, {asset.size=}, {size=}) - deleting'
+        )
+        asset.delete()
+        return None
+
+    session = release.session
+    orig_read_timeout = session.default_read_timeout
+    session.default_read_timeout = max(orig_read_timeout or 0, read_timeout)
+
+    try:
+        for attempt in range(retries + 1):
+            if asset := present_asset():
+                return asset
+
+            try:
+                with open(path, 'rb') as f:
+                    return release.upload_asset(
+                        content_type=content_type,
+                        name=name,
+                        asset=f,
+                    )
+            except (
+                github3.exceptions.ConnectionError,
+                github3.exceptions.ServerError,
+            ) as e:
+                logger.warning(
+                    f'error while uploading {name=} ({attempt=}, {retries=}): {e}'
+                )
+                time.sleep(retry_interval * (attempt + 1))
+                if attempt == retries:
+                    # the last attempt may still have succeeded server-side
+                    if asset := present_asset():
+                        return asset
+                    raise
+    finally:
+        session.default_read_timeout = orig_read_timeout
 
 
 def delete_outdated_draft_releases(
