@@ -7,9 +7,8 @@ helper used by the `signed-commit` composite-action.
 
 Computes exact Git-tree changes from an immutable `--source-commit`, or from the staged worktree
 (optionally restricted to `--paths`), against `--expected-head-oid`. Creates a GitHub-signed commit
-onto `--branch` via `createCommitOnBranch` (or the REST Git Data API for changes it cannot
-express: submodules, new executables, symlinks and mode changes) and
-checks its tree.
+onto `--branch` via `createCommitOnBranch` (or the REST Git Data API for gitlinks and file modes)
+and checks its tree.
 
 The GraphQL-logic is kept self-contained in this script (rather than importing `github.commit`)
 on purpose: this file is always loaded from the pinned action-ref via `GITHUB_ACTION_PATH`,
@@ -127,7 +126,7 @@ class FileChange:
     mode: str | None = None
     # submodule target commit, set instead of `content`
     gitlink_oid: str | None = None
-    # set if createCommitOnBranch cannot express this change (it cannot set file modes)
+    # createCommitOnBranch cannot express this change (it cannot set file modes)
     needs_rest: bool = False
 
     @property
@@ -194,10 +193,8 @@ def _tree_changes(
     for metadata in tokens:
         old_mode, new_mode, _, new_oid, _ = metadata.decode('ascii').removeprefix(':').split()
         path = next(tokens).decode('utf-8')
-        # createCommitOnBranch's FileAddition has no mode: existing regular files retain theirs,
-        # new files become 100644. Everything else (new executables or symlinks, mode changes,
-        # symlink retargets, gitlinks) is committed via REST, whose tree entries carry an
-        # explicit mode.
+        # createCommitOnBranch can only add 100644 files or keep an existing regular file's mode.
+        # Everything else goes via REST, whose tree entries carry an explicit mode.
         files = ('100644', '100755', '120000')
         if _GITLINK_MODE in (old_mode, new_mode):
             # add, move or remove a submodule. Replacing a file with a submodule (or back) is not
@@ -354,9 +351,8 @@ def _create_signed_commit_rest(
 ) -> str:
     '''
     creates a commit via the REST Git Data API and fast-forwards `branch` to it. Used for changes
-    createCommitOnBranch cannot express (submodules, new executables, symlinks, mode changes).
-    Signature and tree are checked before the branch moves, so an unsigned or unexpected commit is
-    never published.
+    createCommitOnBranch cannot express (gitlinks, file modes). Signature and tree are checked
+    before the branch moves, so an unsigned or unexpected commit is never published.
     '''
     api = f'{_rest_api_base(host)}/repos/{repository}'
     ref_url = f'{api}/git/refs/heads/{urllib.parse.quote(branch, safe="/")}'
@@ -442,8 +438,7 @@ def create_signed_commit(
     release-commits, which frequently carry no diff. If `expected_tree_oid` is given, the returned
     commit's tree must match it. The CLI always supplies the exact intended tree.
 
-    Changes createCommitOnBranch cannot express (`needs_rest`) are committed via
-    `_create_signed_commit_rest`.
+    Changes with `needs_rest` are committed via `_create_signed_commit_rest`.
     '''
     if not changes and not allow_empty:
         raise ValueError('refusing to create a commit without any file-changes')

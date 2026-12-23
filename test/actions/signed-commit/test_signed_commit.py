@@ -522,7 +522,7 @@ def test_worktree_path_filter_verifies_only_selected_tree(repo, monkeypatch):
 
 
 def _mode_transition(repo, old_mode, new_mode):
-    '''Commit `entry` with old_mode (None: absent), then with new_mode. Returns (parent, source).'''
+    '''Commits `entry` as old_mode (None: absent), then as new_mode. Returns (parent, source).'''
     def entry(mode, value):
         if mode == '160000':
             oid = value
@@ -572,7 +572,7 @@ def test_file_mode_changes_are_committed_via_rest(repo, monkeypatch, old_mode, n
 
 
 def test_new_executables_with_regular_changes_via_rest(repo, monkeypatch):
-    # e.g. moving a branch onto a release tree that adds scripts and deletes files
+    # e.g. a release tree that adds and removes scripts
     (repo / 'old-script').write_text('#!/bin/sh\n')
     (repo / 'old-script').chmod(0o755)
     parent = _commit(repo, 'old script')

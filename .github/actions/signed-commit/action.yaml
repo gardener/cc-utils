@@ -14,11 +14,10 @@ description: |
 
   Requires a checked-out git-repository and performs `install-gardener-gha-libs` itself.
 
-  `createCommitOnBranch` cannot set per-file modes. Changes it cannot express (submodule
-  gitlinks, new executable files, mode changes, symlink writes) are committed via the REST Git
-  Data API instead. Replacing a file with a submodule (or back) is rejected. The signature is
-  checked before the branch moves, so an unsigned commit fails the action without publishing it.
-  GitHub documents signing of such commits for github.com, not for GitHub Enterprise Server.
+  Gitlinks and file-mode changes (which `createCommitOnBranch` cannot express) are committed via
+  the REST Git Data API. Its signature is checked before the branch moves, so an unsigned commit
+  fails the action without publishing it. GitHub documents signing of such commits for github.com,
+  not for GitHub Enterprise Server.
 
 inputs:
   token:
