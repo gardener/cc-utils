@@ -553,6 +553,16 @@ def main():
     parser.add_argument('--message', required=True, help='commit headline')
     parser.add_argument('--token', default=os.environ.get('GITHUB_TOKEN'))
     parser.add_argument(
+        '--host',
+        default='',
+        help='GitHub host to commit to (defaults to the host of GITHUB_SERVER_URL)',
+    )
+    parser.add_argument(
+        '--working-directory',
+        default='.',
+        help='path of the checked-out repository',
+    )
+    parser.add_argument(
         '--source-commit',
         default='',
         help='sign this immutable commit tree; its single parent must equal expected-head-oid',
@@ -575,6 +585,9 @@ def main():
     parser.add_argument('--github-output', default=os.environ.get('GITHUB_OUTPUT'))
     parsed = parser.parse_args()
 
+    # all git-calls below run against the repository in the current directory
+    os.chdir(parsed.working_directory)
+
     paths = [line.strip() for line in parsed.paths.splitlines() if line.strip()] or None
 
     expected_head_oid = _commit_oid(parsed.expected_head_oid or 'HEAD')
@@ -586,7 +599,7 @@ def main():
         print('no changes to commit - nothing to do')
         return
 
-    host, _, _ = github.host_org_and_repo(repo_url=None)
+    host = parsed.host or github.host_org_and_repo(repo_url=None)[0]
     commit_oid = create_signed_commit(
         token=parsed.token,
         repository=parsed.repository,

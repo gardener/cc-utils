@@ -29,6 +29,18 @@ inputs:
     required: false
     default: ${{ github.repository }}
     description: the `<org>/<repo>` to commit to.
+  github-host:
+    required: false
+    default: ''
+    description: |
+      the GitHub host of `repository` (e.g. `github.tools.sap`). Defaults to the workflow's host.
+      Set it when committing to a repository on another host (`token` must be valid for that host).
+  working-directory:
+    required: false
+    default: '.'
+    description: |
+      the path of the checked-out `repository`. Set it if that repository is not checked out at
+      the workspace root.
   branch:
     required: false
     default: ''
@@ -130,6 +142,7 @@ runs:
       if: ${{ inputs.manage-signing-branch == 'true' }}
       id: signing-branch
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -165,6 +178,8 @@ runs:
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
         REPOSITORY: ${{ inputs.repository }}
+        GITHUB_HOST: ${{ inputs.github-host }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
         BRANCH: ${{ inputs.branch || steps.signing-branch.outputs.name }}
         MESSAGE: ${{ inputs.message }}
         EXPECTED_HEAD_OID: ${{ inputs.expected-head-oid }}
@@ -178,6 +193,8 @@ runs:
           --branch "${BRANCH}"
           --message "${MESSAGE}"
           --paths "${PATHS}"
+          --host "${GITHUB_HOST}"
+          --working-directory "${WORKING_DIRECTORY}"
         )
         if [ -n "${EXPECTED_HEAD_OID}" ]; then
           args+=(--expected-head-oid "${EXPECTED_HEAD_OID}")
@@ -192,6 +209,7 @@ runs:
     - name: fetch-and-reset
       if: ${{ inputs.fetch-signed-commit == 'true' }}
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         SIGNED_OID: ${{ steps.commit.outputs.commit-sha }}
       run: |
@@ -205,6 +223,7 @@ runs:
     - name: cleanup-signing-branch
       if: ${{ always() && inputs.manage-signing-branch == 'true' && steps.signing-branch.outputs.name != '' }}
       shell: bash
+      working-directory: ${{ inputs.working-directory }}
       env:
         SIGNING_BRANCH: ${{ steps.signing-branch.outputs.name }}
         EXPECTED_OID: ${{ steps.commit.outputs.commit-sha || steps.signing-branch.outputs.expected-oid }}
