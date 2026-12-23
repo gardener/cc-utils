@@ -130,6 +130,24 @@ on:
         type: string
         description: |
           The runner to use for executing the workflow. If not set, default values are being used.ironment is used.
+      extra-token-permissions:
+        required: false
+        default: ''
+        type: string
+        description: |
+          Optional additional permissions (newline-separated `<name>: <level>`, kebab-case) for the
+          token used to create upgrade-commits and -pullrequests. They are added to the default
+          `contents: write` and `pull-requests: write`.
+
+          Needed if the `set_dependency_version` callback changes files that require additional
+          permissions, e.g. `workflows: write` for files below `.github/workflows`. The requested
+          permissions must be allowed by the token-server's trust-configuration.
+
+          Example:
+          ```
+          extra-token-permissions: |
+            workflows: write
+          ```
 
 jobs:
   prepare:
@@ -166,6 +184,7 @@ jobs:
           github-auth-token-permissions: |
             contents: write
             pull-requests: write
+            ${{ inputs.extra-token-permissions }}
       - uses: gardener/cc-utils/.github/actions/ocm-upgrade@master
         with:
           component-descriptor: ${{ inputs.component-descriptor }}
