@@ -64,7 +64,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+    - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@05228aac030b18063bf53ab3c14267a78e4268bd
     - name: preprocess
       id: preprocess
       shell: bash
