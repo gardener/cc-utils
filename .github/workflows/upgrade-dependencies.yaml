@@ -135,12 +135,8 @@ on:
         default: false
         type: boolean
         description: |
-          If true, the token used to create upgrade-commits and -pullrequests is additionally
-          requested with `workflows: write` (on top of `contents: write` and `pull-requests: write`).
-
-          Needed if the `set_dependency_version` callback changes files below `.github/workflows`
-          (e.g. bumps digest-pinned `uses:` references). Without it, such upgrade-commits are
-          refused. The permission must be allowed by the token-server's trust-configuration.
+          Request `workflows: write` for the upgrade-token. Required if upgrade-commits change files
+          below `.github/workflows`.
 
 jobs:
   prepare:
