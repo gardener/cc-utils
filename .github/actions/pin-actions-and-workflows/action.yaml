@@ -66,13 +66,23 @@ runs:
   steps:
     - name: mask-sensitive-inputs
       shell: bash
-      run: echo "::add-mask::${{ inputs.token }}"
-    - name: configure-git-identity
-      shell: bash
+      env:
+        INPUT_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
-        git config --global user.name '${{ inputs.git-user-name }}'
-        git config --global user.email '${{ inputs.git-user-email }}'
+        token="${INPUT_TOKEN//'%'/'%25'}"
+        token="${token//$'\r'/'%0D'}"
+        token="${token//$'\n'/'%0A'}"
+        printf '::add-mask::%s\n' "${token}"
+    - name: configure-git-identity
+      shell: bash
+      env:
+        GIT_USER_NAME: ${{ inputs.git-user-name }}
+        GIT_USER_EMAIL: ${{ inputs.git-user-email }}
+      run: |
+        set -euo pipefail
+        git config --global -- user.name "${GIT_USER_NAME}"
+        git config --global -- user.email "${GIT_USER_EMAIL}"
 
     - name: import-release-commit
       if: ${{ inputs.release-commit-objects-artefact != '' }}
@@ -95,28 +105,19 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
+        OWN_REF: ${{ inputs.own-ref }}
+        OWN_ORG: ${{ inputs.own-org || github.repository_owner }}
+        OWN_REPO: ${{ inputs.own-repo || github.event.repository.name }}
+        BUNDLE_DIR: ${{ inputs.bundle-dir || steps.bundle.outputs.bundle-dir }}
       run: |
         set -euo pipefail
 
-        bundle_dir='${{ inputs.bundle-dir }}'
-        [ -z "${bundle_dir}" ] && bundle_dir='${{ steps.bundle.outputs.bundle-dir }}'
-
-        # derive org/repo from github.repository if not explicitly provided
-        own_org='${{ inputs.own-org }}'
-        own_repo='${{ inputs.own-repo }}'
-        if [ -z "${own_org}" ]; then
-          own_org='${{ github.repository_owner }}'
-        fi
-        if [ -z "${own_repo}" ]; then
-          own_repo='${{ github.event.repository.name }}'
-        fi
-
-        '${{ github.action_path }}/pin.py' \
-          --repo-root '${{ github.workspace }}' \
-          --own-ref '${{ inputs.own-ref }}' \
-          --own-org "${own_org}" \
-          --own-repo "${own_repo}" \
-          --bundle-dir "${bundle_dir}"
+        "${GITHUB_ACTION_PATH}/pin.py" \
+          --repo-root "${GITHUB_WORKSPACE}" \
+          --own-ref "${OWN_REF}" \
+          --own-org "${OWN_ORG}" \
+          --own-repo "${OWN_REPO}" \
+          --bundle-dir "${BUNDLE_DIR}"
 
 outputs:
   pin-tip:
