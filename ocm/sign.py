@@ -10,10 +10,31 @@ import hashlib
 import json
 
 import ocm
+import ocm.access
 
 
 class DigestMismatchException(Exception):
     pass
+
+
+def verify_digest_spec(expected: ocm.DigestSpec, actual: ocm.DigestSpec):
+    if (
+        expected.hashAlgorithm != actual.hashAlgorithm
+        or expected.normalisationAlgorithm != actual.normalisationAlgorithm
+        or expected.value != actual.value
+    ):
+        raise DigestMismatchException(
+            f'calculated digest {actual} mismatches existing digest {expected}'
+        )
+
+
+def _check_digest_coverage(digest: ocm.DigestSpec):
+    if (
+        digest.hashAlgorithm == ocm.NO_DIGEST
+        or digest.normalisationAlgorithm == ocm.EXCLUDE_FROM_SIGNATURE
+        or digest.value == ocm.NO_DIGEST
+    ):
+        raise ValueError('Cannot verify resource content excluded from the signature')
 
 
 def normalise_obj(
@@ -48,7 +69,8 @@ def normalise_label(
 def normalise_resource(
     resource: ocm.Resource,
     access_to_digest_lookup: collections.abc.Callable[[ocm.Access], ocm.DigestSpec],
-    verify_digests: bool=False,
+    verify_digests: bool=True,
+    component: ocm.Component=None,
 ) -> list[dict]:
     resource_raw = dataclasses.asdict(resource)
 
@@ -61,33 +83,29 @@ def normalise_resource(
     else:
         del resource_raw['labels']
 
-    # digest is ignored in case no access is specified; otherwise, calculate digest if it is not
-    # existing yet
-    if resource.access:
-        if (
-            resource.digest
-            and verify_digests
-            and not (
-                resource.digest.hashAlgorithm == ocm.NO_DIGEST
-                and resource.digest.normalisationAlgorithm == ocm.EXCLUDE_FROM_SIGNATURE
-                and resource.digest.value == ocm.NO_DIGEST
-            )
-        ):
-            digest = access_to_digest_lookup(resource.access)
-            resource_raw['digest'] = dataclasses.asdict(digest)
+    if verify_digests and resource.digest:
+        _check_digest_coverage(resource.digest)
 
-            if resource.digest.value != digest.value:
-                e = DigestMismatchException(
-                    f'calculated digest {digest.value} mismatches existing digest '
-                    f'{resource.digest.value}'
-                )
-                e.add_note(f'{resource=}')
-                raise e
-
-        elif not resource.digest:
-            resource_raw['digest'] = dataclasses.asdict(access_to_digest_lookup(resource.access))
-
+    has_access = resource.access and resource.access.type not in (ocm.AccessType.NONE, 'none', None)
+    if has_access:
+        if verify_digests or not resource.digest:
+            # Only resolve the lookup input: access locations remain outside the signed form,
+            # and existing single-argument digest callbacks continue to work.
+            access = ocm.access.resolve_access(resource.access, component)
+            digest = access_to_digest_lookup(access)
+            if verify_digests:
+                _check_digest_coverage(digest)
+            if resource.digest:
+                try:
+                    verify_digest_spec(resource.digest, digest)
+                except DigestMismatchException as e:
+                    e.add_note(f'{resource=}')
+                    raise
+            else:
+                resource_raw['digest'] = dataclasses.asdict(digest)
     else:
+        if verify_digests and resource.digest:
+            raise ValueError('Cannot verify a resource digest without content access')
         del resource_raw['digest']
 
     # extra-identity is expected to be null instead of an empty object by OCM-cli in case it does
@@ -102,7 +120,7 @@ def normalise_component_reference(
     component_reference: ocm.ComponentReference,
     component_descriptor_lookup: collections.abc.Callable[[ocm.ComponentIdentity], ocm.ComponentDescriptor], # noqa: E501
     access_to_digest_lookup: collections.abc.Callable[[ocm.Access], ocm.DigestSpec],
-    verify_digests: bool=False,
+    verify_digests: bool=True,
     normalisation: ocm.NormalisationAlgorithm=ocm.NormalisationAlgorithm.JSON_NORMALISATION,
 ) -> list[dict]:
     component_reference_raw = dataclasses.asdict(component_reference)
@@ -126,23 +144,19 @@ def normalise_component_reference(
             normalisation=normalisation,
         )
 
-        component_reference_raw['digest'] = dataclasses.asdict(ocm.DigestSpec(
+        calculated_digest = ocm.DigestSpec(
             hashAlgorithm='SHA-256',
             normalisationAlgorithm=normalisation,
             value=digest,
-        ))
-
-    if (
-        verify_digests
-        and component_reference.digest
-        and component_reference.digest.value != digest
-    ):
-        e = DigestMismatchException(
-            f'calculated digest {digest} mismatches existing digest '
-            f'{component_reference.digest.value}'
         )
-        e.add_note(f'{component_reference=}')
-        raise e
+        if component_reference.digest:
+            try:
+                verify_digest_spec(component_reference.digest, calculated_digest)
+            except DigestMismatchException as e:
+                e.add_note(f'{component_reference=}')
+                raise
+        else:
+            component_reference_raw['digest'] = dataclasses.asdict(calculated_digest)
 
     # extra-identity is expected to be null instead of an empty object by OCM-cli in case it does
     # not contain any elements
@@ -156,7 +170,7 @@ def normalise_component(
     component: ocm.Component,
     component_descriptor_lookup: collections.abc.Callable[[ocm.ComponentIdentity], ocm.ComponentDescriptor], # noqa: E501
     access_to_digest_lookup: collections.abc.Callable[[ocm.Access], ocm.DigestSpec],
-    verify_digests: bool=False,
+    verify_digests: bool=True,
     normalisation: ocm.NormalisationAlgorithm=ocm.NormalisationAlgorithm.JSON_NORMALISATION,
 ) -> list[dict]:
     component_raw = dataclasses.asdict(component)
@@ -199,6 +213,7 @@ def normalise_component(
             resource=resource,
             access_to_digest_lookup=access_to_digest_lookup,
             verify_digests=verify_digests,
+            component=component,
         ))
     component_raw['resources'] = resources
 
@@ -219,7 +234,7 @@ def normalise_component_descriptor(
     component_descriptor: ocm.ComponentDescriptor,
     component_descriptor_lookup: collections.abc.Callable[[ocm.ComponentIdentity], ocm.ComponentDescriptor], # noqa: E501
     access_to_digest_lookup: collections.abc.Callable[[ocm.Access], ocm.DigestSpec],
-    verify_digests: bool=False,
+    verify_digests: bool=True,
     normalisation: ocm.NormalisationAlgorithm=ocm.NormalisationAlgorithm.JSON_NORMALISATION,
 ) -> list[dict]:
     '''
@@ -234,7 +249,8 @@ def normalise_component_descriptor(
     @param access_to_digest_lookup:
         used to retrieve the digest of an resource by its access specification
     @param verify_digests:
-        if set, verify already existing digests instead of assuming they are correct
+        verify already existing digests instead of assuming they are correct (default: True).
+        Explicitly disabling this only checks the descriptor representation, not resource content.
     @param normalisation:
         the algorithm used to create a normalised representation of the component descriptor
     '''
@@ -259,7 +275,7 @@ def component_descriptor_digest(
     component_descriptor: ocm.ComponentDescriptor,
     component_descriptor_lookup: collections.abc.Callable[[ocm.ComponentIdentity], ocm.ComponentDescriptor], # noqa: E501
     access_to_digest_lookup: collections.abc.Callable[[ocm.Access], ocm.DigestSpec],
-    verify_digests: bool=False,
+    verify_digests: bool=True,
     normalisation: ocm.NormalisationAlgorithm=ocm.NormalisationAlgorithm.JSON_NORMALISATION,
 ) -> str:
     '''
@@ -272,7 +288,8 @@ def component_descriptor_digest(
     @param access_to_digest_lookup:
         used to retrieve the digest of an resource by its access specification
     @param verify_digests:
-        if set, verify already existing digests instead of assuming they are correct
+        verify already existing digests instead of assuming they are correct (default: True).
+        Explicitly disabling this only checks the descriptor representation, not resource content.
     @param normalisation:
         the algorithm used to create a normalised representation of the component descriptor as
         input for the digest calculation

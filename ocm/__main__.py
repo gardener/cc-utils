@@ -872,6 +872,12 @@ def normalise(parsed):
 
 
 def validate(parsed):
+    if not parsed.validate_digests:
+        print(
+            'Warning: resource digest verification is disabled; '
+            'only the descriptor signature will be checked, not resource content.',
+            file=sys.stderr,
+        )
     component_descriptor, normalised = _normalise(parsed)
 
     digest = hashlib.sha256(normalised.encode('utf-8')).digest()
