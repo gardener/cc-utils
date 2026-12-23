@@ -15,8 +15,21 @@ defaults:
   run:
     shell: bash
 
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
+  authorize:
+    uses: ./.github/workflows/authorize-release.yaml
+    permissions:
+      actions: read
+      contents: read
+
   build:
+    needs: authorize
     uses: ./.github/workflows/build-ocm.yaml
     secrets: inherit
     permissions:
@@ -25,6 +38,7 @@ jobs:
       id-token: write
     with:
       mode: release
+      github-environment: release
 
   release-to-github-and-bump:
     uses: ./.github/workflows/release.yaml
@@ -37,6 +51,7 @@ jobs:
       id-token: write
     with:
       release-commit-target: branch
+      github-environment: release
       next-version: bump-minor
       github-tag-template: 'ocm/${version}'
       version-versionfile: ocm/image-version
