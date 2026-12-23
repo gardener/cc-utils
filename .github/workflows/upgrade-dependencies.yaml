@@ -165,7 +165,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@b5f5dfc8899e19131c52d24de1eb216f7e4ecb24
         id: checkout
         with:
           submodules: ${{ inputs.checkout-submodules }}
@@ -174,7 +174,7 @@ jobs:
             contents: write
             pull-requests: write
             ${{ inputs.allow-workflow-changes && 'workflows: write' || '' }}
-      - uses: gardener/cc-utils/.github/actions/ocm-upgrade@master
+      - uses: gardener/cc-utils/.github/actions/ocm-upgrade@95d3633f5d995ad0fba510d3c7d45dc7c45eb73f
         with:
           component-descriptor: ${{ inputs.component-descriptor }}
           component-descriptor-artifact: ${{ inputs.component-descriptor == '' && needs.prepare.outputs.component-descriptor-artefact || '' }}
