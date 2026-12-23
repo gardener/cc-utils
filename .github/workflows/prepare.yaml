@@ -197,7 +197,6 @@ jobs:
     environment: ${{ inputs.github-environment }}
     runs-on: ${{ inputs.github-runs-on || vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
     permissions:
-      contents: read
       id-token: write
     outputs:
       ocm-repository: ${{ steps.params.outputs.ocm-repository }}
