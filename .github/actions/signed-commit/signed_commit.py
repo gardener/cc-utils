@@ -7,7 +7,8 @@ helper used by the `signed-commit` composite-action.
 
 Computes exact Git-tree changes from an immutable `--source-commit`, or from the staged worktree
 (optionally restricted to `--paths`), against `--expected-head-oid`. Creates a GitHub-signed commit
-onto `--branch` via `createCommitOnBranch` (or the REST Git Data API for submodule changes) and
+onto `--branch` via `createCommitOnBranch` (or the REST Git Data API for changes it cannot
+express: submodules, new executables, symlinks and mode changes) and
 checks its tree.
 
 The GraphQL-logic is kept self-contained in this script (rather than importing `github.commit`)
@@ -126,6 +127,8 @@ class FileChange:
     mode: str | None = None
     # submodule target commit, set instead of `content`
     gitlink_oid: str | None = None
+    # set if createCommitOnBranch cannot express this change (it cannot set file modes)
+    needs_rest: bool = False
 
     @property
     def is_gitlink(self) -> bool:
@@ -138,6 +141,7 @@ class _TreeChange:
     old_mode: str
     new_mode: str
     new_oid: str
+    needs_rest: bool = False
 
 
 def _run_git_bytes(*args: str, input: bytes | None=None, env=None) -> bytes:
@@ -190,26 +194,31 @@ def _tree_changes(
     for metadata in tokens:
         old_mode, new_mode, _, new_oid, _ = metadata.decode('ascii').removeprefix(':').split()
         path = next(tokens).decode('utf-8')
-        # FileAddition has no mode. Existing regular files retain theirs, new files are 100644.
-        # Do not turn symlinks/gitlinks into regular files or try to manufacture executable bits.
-        # Gitlinks are committed via REST, whose tree entries carry an explicit mode.
-        reason = 'createCommitOnBranch cannot set file modes'
+        # createCommitOnBranch's FileAddition has no mode: existing regular files retain theirs,
+        # new files become 100644. Everything else (new executables or symlinks, mode changes,
+        # symlink retargets, gitlinks) is committed via REST, whose tree entries carry an
+        # explicit mode.
+        files = ('100644', '100755', '120000')
         if _GITLINK_MODE in (old_mode, new_mode):
             # add, move or remove a submodule. Replacing a file with a submodule (or back) is not
             # supported.
-            supported = {old_mode, new_mode} <= {'000000', _GITLINK_MODE}
-            reason = 'replacing a file with a submodule (or back) is not supported'
+            if not {old_mode, new_mode} <= {'000000', _GITLINK_MODE}:
+                raise ValueError(
+                    f'unsupported Git mode transition for {path!r}: {old_mode} -> {new_mode}; '
+                    'replacing a file with a submodule (or back) is not supported'
+                )
+            needs_rest = True
         elif new_mode == '000000':
-            supported = old_mode in ('100644', '100755', '120000')
+            needs_rest = old_mode not in files
         elif old_mode == '000000':
-            supported = new_mode == '100644'
+            needs_rest = new_mode != '100644'
         else:
-            supported = old_mode == new_mode and new_mode in ('100644', '100755')
-        if not supported:
+            needs_rest = not (old_mode == new_mode and new_mode in ('100644', '100755'))
+        if not {old_mode, new_mode} <= {'000000', _GITLINK_MODE, *files}:
             raise ValueError(
-                f'unsupported Git mode transition for {path!r}: {old_mode} -> {new_mode}; {reason}'
+                f'unsupported Git mode transition for {path!r}: {old_mode} -> {new_mode}'
             )
-        changes.append(_TreeChange(path, old_mode, new_mode, new_oid))
+        changes.append(_TreeChange(path, old_mode, new_mode, new_oid, needs_rest))
     return changes
 
 
@@ -257,13 +266,16 @@ def _prepare_changes(
 
     def to_file_change(c: _TreeChange) -> FileChange:
         if c.new_mode == '000000':
-            return FileChange(path=c.path, delete=True, mode=c.old_mode)
+            return FileChange(path=c.path, delete=True, mode=c.old_mode, needs_rest=c.needs_rest)
         if c.new_mode == _GITLINK_MODE:
-            return FileChange(path=c.path, mode=c.new_mode, gitlink_oid=c.new_oid)
+            return FileChange(
+                path=c.path, mode=c.new_mode, gitlink_oid=c.new_oid, needs_rest=True,
+            )
         return FileChange(
             path=c.path,
             content=_run_git_bytes('cat-file', 'blob', c.new_oid),
             mode=c.new_mode,
+            needs_rest=c.needs_rest,
         )
 
     return [to_file_change(c) for c in tree_changes], tree_oid
@@ -341,9 +353,10 @@ def _create_signed_commit_rest(
     expected_tree_oid: str | None,
 ) -> str:
     '''
-    creates a commit via the REST Git Data API and fast-forwards `branch` to it. Used for submodule
-    changes, which createCommitOnBranch cannot express. Signature and tree are checked before the
-    branch moves, so an unsigned or unexpected commit is never published.
+    creates a commit via the REST Git Data API and fast-forwards `branch` to it. Used for changes
+    createCommitOnBranch cannot express (submodules, new executables, symlinks, mode changes).
+    Signature and tree are checked before the branch moves, so an unsigned or unexpected commit is
+    never published.
     '''
     api = f'{_rest_api_base(host)}/repos/{repository}'
     ref_url = f'{api}/git/refs/heads/{urllib.parse.quote(branch, safe="/")}'
@@ -429,13 +442,14 @@ def create_signed_commit(
     release-commits, which frequently carry no diff. If `expected_tree_oid` is given, the returned
     commit's tree must match it. The CLI always supplies the exact intended tree.
 
-    Changes containing submodule gitlinks are committed via `_create_signed_commit_rest`.
+    Changes createCommitOnBranch cannot express (`needs_rest`) are committed via
+    `_create_signed_commit_rest`.
     '''
     if not changes and not allow_empty:
         raise ValueError('refusing to create a commit without any file-changes')
 
-    if any(c.is_gitlink for c in changes):
-        print('submodule changes - creating commit via REST Git Data API')
+    if any(c.needs_rest or c.is_gitlink for c in changes):
+        print('submodule or file-mode changes - creating commit via REST Git Data API')
         return _create_signed_commit_rest(
             session=github.github_api(token=token).session,
             host=host,
