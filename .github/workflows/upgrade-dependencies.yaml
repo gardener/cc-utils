@@ -130,6 +130,13 @@ on:
         type: string
         description: |
           The runner to use for executing the workflow. If not set, default values are being used.ironment is used.
+      allow-workflow-changes:
+        required: false
+        default: false
+        type: boolean
+        description: |
+          Request `workflows: write` for the upgrade-token. Required if upgrade-commits change files
+          below `.github/workflows`.
 
 jobs:
   prepare:
@@ -166,6 +173,7 @@ jobs:
           github-auth-token-permissions: |
             contents: write
             pull-requests: write
+            ${{ inputs.allow-workflow-changes && 'workflows: write' || '' }}
       - uses: gardener/cc-utils/.github/actions/ocm-upgrade@master
         with:
           component-descriptor: ${{ inputs.component-descriptor }}
