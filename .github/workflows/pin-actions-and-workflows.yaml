@@ -10,6 +10,10 @@ on:
           Ref (branch name or commit digest) to read from. Defaults to `master`.
   workflow_call:
     inputs:
+      github-environment:
+        type: string
+        default: ''
+        description: Environment used for token exchange and signed pinning commits.
       own-ref:
         type: string
         default: master
@@ -44,6 +48,7 @@ on:
 
 jobs:
   build-bundle:
+    environment: ${{ inputs.github-environment || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +79,7 @@ jobs:
           path: ${{ steps.bundle.outputs.bundle-dir }}
 
   pin:
+    environment: ${{ inputs.github-environment || '' }}
     needs: build-bundle
     runs-on: ${{ vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
     permissions:
