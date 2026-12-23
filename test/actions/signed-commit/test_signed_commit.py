@@ -521,12 +521,8 @@ def test_worktree_path_filter_verifies_only_selected_tree(repo, monkeypatch):
     assert _git(repo, 'ls-files', '--', 'unrelated') == 'unrelated'
 
 
-@pytest.mark.parametrize('old_mode,new_mode', [
-    (None, '100755'), ('100644', '100755'), ('100755', '100644'),
-    (None, '120000'), ('100644', '120000'), ('120000', '100644'),
-    ('120000', '120000'), ('100644', '160000'), ('160000', '100644'),
-])
-def test_unrepresentable_modes_fail_before_post(repo, monkeypatch, old_mode, new_mode):
+def _mode_transition(repo, old_mode, new_mode):
+    '''Commits `entry` as old_mode (None: absent), then as new_mode. Returns (parent, source).'''
     def entry(mode, value):
         if mode == '160000':
             oid = value
@@ -545,16 +541,54 @@ def test_unrepresentable_modes_fail_before_post(repo, monkeypatch, old_mode, new
     # The gitlink object is a real commit; the symlink blob is never dereferenced.
     entry(new_mode, parent if new_mode == '160000' else '/different/secret')
     _git(repo, 'commit', '-qm', 'new mode')
-    source = _head(repo)
+    return parent, _head(repo)
+
+
+@pytest.mark.parametrize('old_mode,new_mode', [('100644', '160000'), ('160000', '100644')])
+def test_file_submodule_replacement_fails_before_post(repo, monkeypatch, old_mode, new_mode):
+    parent, source = _mode_transition(repo, old_mode, new_mode)
     session, _ = _mock_session({})
-    if '160000' in (old_mode, new_mode):
-        reason = 'replacing a file with a submodule \\(or back\\) is not supported'
-    else:
-        reason = 'createCommitOnBranch cannot set file modes'
+    reason = 'replacing a file with a submodule \\(or back\\) is not supported'
     with _patch_api(session):
         with pytest.raises(ValueError, match=f'unsupported Git mode transition.*; {reason}$'):
             _main(monkeypatch, parent, '--source-commit', source)
     session.post.assert_not_called()
+
+
+@pytest.mark.parametrize('old_mode,new_mode', [
+    (None, '100755'), ('100644', '100755'), ('100755', '100644'),
+    (None, '120000'), ('100644', '120000'), ('120000', '100644'),
+    ('120000', '120000'),
+])
+def test_file_mode_changes_are_committed_via_rest(repo, monkeypatch, old_mode, new_mode):
+    parent, source = _mode_transition(repo, old_mode, new_mode)
+    api = _GitRestApi(repo, branch_head=parent)
+    with api.patched():
+        _main(monkeypatch, parent, '--source-commit', source)
+    new_head = api.refs['main']
+    assert _git(repo, 'rev-parse', f'{new_head}^{{tree}}') == \
+        _git(repo, 'rev-parse', f'{source}^{{tree}}')
+    assert _git(repo, 'ls-tree', new_head, '--', 'entry').startswith(f'{new_mode} blob')
+
+
+def test_new_executables_with_regular_changes_via_rest(repo, monkeypatch):
+    # e.g. a release tree that adds and removes scripts
+    (repo / 'old-script').write_text('#!/bin/sh\n')
+    (repo / 'old-script').chmod(0o755)
+    parent = _commit(repo, 'old script')
+    (repo / 'old-script').unlink()
+    (repo / 'new-script').write_text('#!/bin/sh\nexit 0\n')
+    (repo / 'new-script').chmod(0o755)
+    (repo / 'VERSION').write_text('2.0.0\n')
+    source = _commit(repo, 'release tree')
+    api = _GitRestApi(repo, branch_head=parent)
+    with api.patched():
+        _main(monkeypatch, parent, '--source-commit', source)
+    new_head = api.refs['main']
+    assert _git(repo, 'rev-parse', f'{new_head}^{{tree}}') == \
+        _git(repo, 'rev-parse', f'{source}^{{tree}}')
+    assert _git(repo, 'ls-tree', new_head, '--', 'new-script').startswith('100755 blob')
+    assert _git(repo, 'ls-tree', new_head, '--', 'old-script') == ''
 
 
 def test_existing_executable_content_update_preserves_mode(repo, monkeypatch):
@@ -892,7 +926,7 @@ class _GitRestApi:
         ).stdout.decode().strip()
 
     def request(self, method, url, json=None, timeout=None):
-        assert not url.endswith('/graphql'), 'GraphQL must not be used for gitlinks'
+        assert not url.endswith('/graphql'), 'GraphQL must not be used for REST-only changes'
         path = url.split('/repos/o/r/', 1)[1]
         self.calls.append((method, path, json))
         if method == 'POST' and path == 'git/blobs':
