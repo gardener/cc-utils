@@ -175,11 +175,11 @@ runs:
     - name: signed-commit
       id: commit
       shell: bash
-      working-directory: ${{ inputs.working-directory }}
       env:
         GITHUB_TOKEN: ${{ inputs.token }}
         REPOSITORY: ${{ inputs.repository }}
         GITHUB_HOST: ${{ inputs.github-host }}
+        WORKING_DIRECTORY: ${{ inputs.working-directory }}
         BRANCH: ${{ inputs.branch || steps.signing-branch.outputs.name }}
         MESSAGE: ${{ inputs.message }}
         EXPECTED_HEAD_OID: ${{ inputs.expected-head-oid }}
@@ -194,6 +194,7 @@ runs:
           --message "${MESSAGE}"
           --paths "${PATHS}"
           --host "${GITHUB_HOST}"
+          --working-directory "${WORKING_DIRECTORY}"
         )
         if [ -n "${EXPECTED_HEAD_OID}" ]; then
           args+=(--expected-head-oid "${EXPECTED_HEAD_OID}")

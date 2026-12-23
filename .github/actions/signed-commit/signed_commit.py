@@ -558,6 +558,11 @@ def main():
         help='GitHub host to commit to (defaults to the host of GITHUB_SERVER_URL)',
     )
     parser.add_argument(
+        '--working-directory',
+        default='.',
+        help='path of the checked-out repository',
+    )
+    parser.add_argument(
         '--source-commit',
         default='',
         help='sign this immutable commit tree; its single parent must equal expected-head-oid',
@@ -579,6 +584,9 @@ def main():
     )
     parser.add_argument('--github-output', default=os.environ.get('GITHUB_OUTPUT'))
     parsed = parser.parse_args()
+
+    # all git-calls below run against the repository in the current directory
+    os.chdir(parsed.working_directory)
 
     paths = [line.strip() for line in parsed.paths.splitlines() if line.strip()] or None
 
