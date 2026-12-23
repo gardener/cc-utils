@@ -517,10 +517,15 @@ jobs:
         if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
         uses: gardener/cc-utils/.github/actions/install-cbomkit-theia@master
 
+      - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
+        if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
+
       - name: 'generate SBOM / ${{ matrix.args.platform-name }}'
         if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
         id: sbom-generate
         shell: bash
+        env:
+          SYFT_GOLANG_MAIN_MODULE_VERSION_FROM_CONTENTS: true
         run: |
           set -euo pipefail
           syft scan '${{ matrix.args.image-reference }}' \
@@ -528,6 +533,48 @@ jobs:
             -o 'cyclonedx-json@1.6=sbom.cdx.json'
           version="$(syft version --output json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: 'enrich Go SBOMs / ${{ matrix.args.platform-name }}'
+        if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
+        shell: python
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          import json
+
+          import oci.auth
+          import oci.client
+          import sbom.gomodversions as sgmv
+          import sbom.inject as sinj
+
+          with open('sbom.spdx.json', 'rb') as f:
+              spdx_bytes = f.read()
+          with open('sbom.cdx.json', 'rb') as f:
+              cdx_bytes = f.read()
+
+          if sgmv.has_unknown_go_versions(cdx_bytes):
+              oci_client = oci.client.Client(
+                  credentials_lookup=oci.auth.docker_credentials_lookup(),
+              )
+              binaries, assignments = sinj.scan_go_settings(
+                  image_ref='${{ matrix.args.image-reference }}',
+                  oci_client=oci_client,
+              )
+              spdx_bytes, cdx_bytes, recoveries = sgmv.enrich_sboms(
+                  spdx_bytes=spdx_bytes,
+                  cdx_bytes=cdx_bytes,
+                  binaries=binaries,
+              )
+              with open('sbom.spdx.json', 'wb') as f:
+                  f.write(spdx_bytes)
+              with open('sbom.cdx.json', 'wb') as f:
+                  f.write(cdx_bytes)
+              with open('go-scan-result.json', 'w') as f:
+                  json.dump({
+                      'binaries': binaries,
+                      'godebug_assignments': assignments,
+                  }, f)
+              print(f'recovered {len(recoveries)} exact Go module versions')
 
       - name: 'generate CBOM / ${{ matrix.args.platform-name }}'
         if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
@@ -539,9 +586,6 @@ jobs:
             '${{ matrix.args.image-reference }}' > cbom.cdx.json
           version="$(cbomkit-theia version 2>/dev/null | awk '{print $NF}' || true)"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
-
-      - uses: gardener/cc-utils/.github/actions/install-gardener-gha-libs@master
-        if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
 
       - name: 'push SBOM referrers / ${{ matrix.args.platform-name }}'
         if: ${{ inputs.generate-sbom && needs.preprocess.outputs.push == 'true' }}
@@ -799,6 +843,9 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: |
+          import json
+          import os
+
           import oci.auth
           import oci.client
           import sbom.inject
@@ -806,9 +853,18 @@ jobs:
           oci_client = oci.client.Client(
               credentials_lookup=oci.auth.docker_credentials_lookup(),
           )
+          scan_result = None
+          if os.path.isfile('go-scan-result.json'):
+              with open('go-scan-result.json') as f:
+                  document = json.load(f)
+              scan_result = (
+                  document['binaries'],
+                  document['godebug_assignments'],
+              )
           digest = sbom.inject.scan_go_buildinfo(
               image_ref='${{ matrix.args.image-reference }}',
               oci_client=oci_client,
+              scan_result=scan_result,
           )
           print(f'go-buildinfo referrer: {digest or "none (no Go binaries)"}')
 
