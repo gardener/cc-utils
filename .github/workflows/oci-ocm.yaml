@@ -236,9 +236,14 @@ on:
           An optional authtoken that is hardcoded to be used for authentication against dockerhub.
           This is often needed in order to avoid running into rate-limits.
 
+          Note: OIDC-based authentication against dockerhub (via docker/login-action) is preferred
+          over using a static token, and should be used where possible. It is enabled by setting
+          both the `DOCKERHUB_OIDC_CONNECTIONID` and `DOCKERHUB_ORGANIZATION` repository/org
+          variables (`vars`). If OIDC is configured, this static token is ignored.
+
           For convenience, if this workflow is called inheriting all secrets, this is read from
           hardcoded secret `DOCKERHUB_RO_AUTH`. If passing secrets explicitly, and auth against
-          dockerhub is required, this input must be provided.
+          dockerhub is required (and OIDC is not configured), this input must be provided.
 
           It is passed as-is, and should be the result of base64-encoding `user:secret`
 
@@ -398,8 +403,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # OIDC-based authentication against dockerhub (via docker/login-action) is preferred over
+          # using a static token. If OIDC is configured (see the `dockerhub-oidc-login` step below),
+          # skip injecting the static token entirely, so it only acts as a fallback.
+          if [ -n '${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}' ] \
+            && [ -n '${{ vars.DOCKERHUB_ORGANIZATION }}' ]; then
+            dockerhub_token=''
+            echo "info: dockerhub OIDC is configured; skipping static dockerhub-token injection"
           # cannot check in if-clause above, as `secrets` ctx is not accessible there
-          if [ -n '${{ secrets.dockerhub-auth-token }}' ]; then
+          elif [ -n '${{ secrets.dockerhub-auth-token }}' ]; then
             dockerhub_token='${{ secrets.dockerhub-auth-token }}'
           elif [ -n '${{ secrets.DOCKERHUB_RO_AUTH }}' ]; then
             dockerhub_token='${{ secrets.DOCKERHUB_RO_AUTH }}'
@@ -445,6 +457,19 @@ jobs:
           oci-image-reference: ${{ matrix.args.image-reference }}
           gh-token: ${{ secrets.GITHUB_TOKEN }}
           extra-auths: ${{ steps.extra-auth.outputs.extra-auths }}
+      - name: dockerhub-oidc-login
+        # OIDC-based authentication against dockerhub, used to avoid dockerhub rate-limits when
+        # pulling base-images during docker-build. Only runs if dockerhub OIDC is configured (both
+        # vars must be set). Must run _after_ oci-auth, as oci-auth (over)writes
+        # $HOME/.docker/config.json; `docker login` performed by this action merges its entry into
+        # the existing config rather than replacing it.
+        if: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID != '' && vars.DOCKERHUB_ORGANIZATION != '' }}
+        continue-on-error: true # successful auth might not be required (e.g. no dockerhub base-image)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        env:
+          DOCKERHUB_OIDC_CONNECTIONID: ${{ vars.DOCKERHUB_OIDC_CONNECTIONID }}
+        with:
+          username: ${{ vars.DOCKERHUB_ORGANIZATION }}
       - uses: gardener/cc-utils/.github/actions/trusted-checkout@master
         with:
           remove-trusted-label: false
