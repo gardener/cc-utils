@@ -63,9 +63,28 @@ def release(tmp_path, monkeypatch):
     state = types.SimpleNamespace(
         path=tmp_path, repo=repo, remote=remote, parent=parent,
         unsigned=unsigned, tree=tree, overrides={}, requests=[], sign_calls=0,
+        tag_claims=[],
     )
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            assert self.path == '/repos/example/project/git/refs'
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            state.tag_claims.append(payload)
+            if hasattr(state, 'competing_tag'):
+                competitor = payload['sha'] if state.competing_tag == 'same' else state.parent
+                git(remote, 'update-ref', payload['ref'], competitor)
+            result = subprocess.run(
+                ('git', '-C', str(remote), 'update-ref', payload['ref'], payload['sha'], ''),
+                capture_output=True,
+            )
+            self.send_response(201 if result.returncode == 0 else 422)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                'ref': payload['ref'], 'object': {'sha': payload['sha']},
+            }).encode())
+
         def do_GET(self):
             state.requests.append(self.path)
             prefix = '/repos/example/project/git/commits/'
@@ -233,7 +252,15 @@ class ReleaseRun:
                 self.outputs[step['id']] = {'commit-sha': oid}
                 continue
             if name == 'publish OCM Component-Descriptor':
-                self.published = yaml.safe_load((state.path / 'descriptor.yaml').read_text())
+                assert git(state.remote, 'rev-parse', TAG), (
+                    'descriptor published before tag creation'
+                )
+                if getattr(state, 'fail_publication', False):
+                    self.failed_step = name
+                    return self
+                self.published = yaml.safe_load(
+                    (state.path / 'descriptor.yaml').read_text(),
+                )
                 continue
             output = state.path / 'step-output'
             output.write_text('')
@@ -314,6 +341,104 @@ def test_matching_published_tag_is_reused_without_moving_refs(release, annotated
     assert git(release.repo, 'rev-parse', TAG) == release.unsigned
     assert git(release.remote, 'rev-parse', TAG) == tag_object
     assert not git(release.remote, 'for-each-ref', 'refs/heads/release-signing/')
+
+
+def test_published_digest_wins_over_repeated_upstream_signing(
+    release: types.SimpleNamespace,
+) -> None:
+    published = make_commit(release, message='published')
+    replacement = make_commit(release, message='re-signed upstream')
+    assert published != replacement
+    tag_object = publish_tag(release, published)
+    run = ReleaseRun(release)
+    run.inputs['pre-signed-release-commit-digest'] = replacement
+    run.run()
+    assert run.failed_step is None, run.error
+    assert run.digest == run.descriptor_commit == published
+    assert git(release.remote, 'rev-parse', TAG) == tag_object
+
+
+@pytest.mark.parametrize('competitor', ['same', 'different'])
+def test_racing_tag_creator_aborts_before_descriptor_publication(
+    release: types.SimpleNamespace,
+    competitor: str,
+) -> None:
+    release.competing_tag = competitor
+    run = ReleaseRun(release).run()
+    assert run.failed_step == 'push tag-ref', run.error
+    assert run.published is None
+    expected = run.digest if competitor == 'same' else release.parent
+    assert git(release.remote, 'rev-parse', TAG) == expected
+
+
+def test_retry_can_complete_descriptor_publication_after_tag_creation(
+    release: types.SimpleNamespace,
+) -> None:
+    release.fail_publication = True
+    first = ReleaseRun(release).run()
+    assert first.failed_step == 'publish OCM Component-Descriptor'
+    assert first.published is None
+    assert git(release.remote, 'rev-parse', TAG) == first.digest
+    release.fail_publication = False
+    git(release.repo, 'reset', '--hard', release.unsigned)
+    retry = ReleaseRun(release).run()
+    assert retry.failed_step is None, retry.error
+    assert retry.digest == retry.descriptor_commit == first.digest
+    assert len(release.tag_claims) == 1
+
+
+def test_pinned_release_retry_preserves_tip_and_descriptor_source(
+    release: types.SimpleNamespace,
+) -> None:
+    signed_root = make_commit(release, message='signed release root')
+    pinned_tip = make_commit(release, parents=[signed_root], message='pinned actions')
+    git(release.repo, 'push', '-q', 'origin', f'{pinned_tip}:refs/heads/pin-signing/test')
+    git(release.repo, 'push', '-q', 'origin', ':refs/heads/pin-signing/test')
+    release.fail_publication = True
+    first = ReleaseRun(release)
+    first.inputs.update({
+        'pre-signed-release-commit-digest': signed_root,
+        'release-tag-commitish': pinned_tip,
+    })
+    first.run()
+    assert first.failed_step == 'publish OCM Component-Descriptor', first.error
+    assert git(release.remote, 'rev-parse', TAG) == pinned_tip
+    release.fail_publication = False
+    git(release.repo, 'reset', '--hard', release.unsigned)
+    retry = ReleaseRun(release)
+    retry.inputs.update(first.inputs)
+    retry.run()
+    assert retry.failed_step is None, retry.error
+    assert retry.digest == retry.descriptor_commit == signed_root
+    assert git(release.remote, 'rev-parse', TAG) == pinned_tip
+    assert len(release.tag_claims) == 1
+
+
+@pytest.mark.parametrize('invalid', ['tip', 'root', 'ancestry'])
+def test_pinned_release_retry_rejects_conflicting_identity(
+    release: types.SimpleNamespace,
+    invalid: str,
+) -> None:
+    signed_root = make_commit(release, message='root')
+    pinned_tip = make_commit(release, parents=[signed_root], message='tip')
+    publish_tag(release, pinned_tip)
+    run = ReleaseRun(release)
+    run.inputs.update({
+        'pre-signed-release-commit-digest': signed_root,
+        'release-tag-commitish': pinned_tip,
+    })
+    if invalid == 'tip':
+        run.inputs['release-tag-commitish'] = signed_root
+    elif invalid == 'root':
+        run.inputs['pre-signed-release-commit-digest'] = ''
+    else:
+        unrelated = make_commit(release, message='unrelated root')
+        git(release.repo, 'push', '-q', 'origin', f'{unrelated}:refs/heads/signing/test')
+        run.inputs['pre-signed-release-commit-digest'] = unrelated
+    run.run()
+    assert run.failed_step == 'reuse-existing-release-commit', run.error
+    assert run.published is None
+    assert git(release.remote, 'rev-parse', TAG) == pinned_tip
 
 
 @pytest.mark.parametrize('mismatch', ('tree', 'parent', 'merge', 'unsigned', 'unverified', 'sha'))

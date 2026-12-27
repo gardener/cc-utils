@@ -37,6 +37,8 @@ def existing_release_commit(
     repository: str,
     token: str,
     api_url: str,
+    release_tag_commitish: str='',
+    pre_signed_release_commit_digest: str='',
 ) -> str | None:
     if not tag_ref.startswith('refs/tags/'):
         raise ValueError(f'not a tag ref: {tag_ref!r}')
@@ -62,13 +64,55 @@ def existing_release_commit(
     # No refspec destination and no auto-following tags: existing refs remain untouched.
     git('fetch', '--no-tags', '--no-write-fetch-head', 'origin', tag_oid)
     oid = git('rev-parse', '--verify', f'{tag_oid}^{{commit}}').stdout.strip()
-    tree, parents = commit_identity(oid)
+    release_oid = oid
+    if release_tag_commitish:
+        # A pinned release tag points at the frozen chain tip, not the main-source commit.
+        # Never confuse that tip with the signed release commit recorded in the descriptor.
+        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', release_tag_commitish):
+            raise ValueError('retrying a pinned release requires an immutable tag commit SHA')
+        if oid != release_tag_commitish:
+            raise ValueError('published tag does not match the expected pinned release tip')
+        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', pre_signed_release_commit_digest):
+            raise ValueError('retrying a pinned release requires its signed release commit SHA')
+        release_oid = pre_signed_release_commit_digest
+        git('fetch', '--no-tags', '--no-write-fetch-head', 'origin', release_oid)
+        ancestry = git('merge-base', '--is-ancestor', release_oid, oid, check=False)
+        if ancestry.returncode == 1:
+            raise ValueError('pinned release tip does not descend from the signed release commit')
+        ancestry.check_returncode()
+
+    tree, parents = commit_identity(release_oid)
     if tree != intended_tree or parents != intended_parents:
         raise ValueError(
             f'published release {tag_ref} ({oid}) does not match the intended release: '
             f'tree {tree} != {intended_tree} or parents {parents} != {intended_parents}'
         )
 
+    verify_release_commit(
+        oid=oid,
+        tag_ref=tag_ref,
+        repository=repository,
+        token=token,
+        api_url=api_url,
+    )
+    if release_oid != oid:
+        verify_release_commit(
+            oid=release_oid,
+            tag_ref=tag_ref,
+            repository=repository,
+            token=token,
+            api_url=api_url,
+        )
+    return release_oid
+
+
+def verify_release_commit(
+    oid: str,
+    tag_ref: str,
+    repository: str,
+    token: str,
+    api_url: str,
+) -> None:
     response = requests.get(
         f'{api_url.rstrip("/")}/repos/{repository}/git/commits/{oid}',
         headers={
@@ -89,18 +133,21 @@ def existing_release_commit(
             f'published release {tag_ref} ({oid}) is not a verified signed commit: '
             f'{verification.get("reason")!r}'
         )
-    return oid
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tag-ref', required=True)
+    parser.add_argument('--release-tag-commitish', default='')
+    parser.add_argument('--pre-signed-release-commit-digest', default='')
     parsed = parser.parse_args()
     oid = existing_release_commit(
         tag_ref=parsed.tag_ref,
         repository=os.environ['GITHUB_REPOSITORY'],
         token=os.environ['GITHUB_TOKEN'],
         api_url=os.environ.get('GITHUB_API_URL', 'https://api.github.com'),
+        release_tag_commitish=parsed.release_tag_commitish,
+        pre_signed_release_commit_digest=parsed.pre_signed_release_commit_digest,
     )
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         output.write(f'digest={oid or ""}\n')

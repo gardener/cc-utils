@@ -329,6 +329,9 @@ on:
         value: ${{ jobs.release-and-bump.outputs.version }}
 jobs:
   release-and-bump:
+    concurrency:
+      group: publish-release-${{ github.repository }}
+      cancel-in-progress: false
     environment: ${{ inputs.github-environment }}
     runs-on: ${{ inputs.github-runs-on || vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
     permissions:
