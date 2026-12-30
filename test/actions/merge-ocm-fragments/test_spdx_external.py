@@ -139,6 +139,76 @@ def _run_process(tmp_dir, resources):
     return result['component']['resources']
 
 
+def test_external_scan_enriches_sboms_before_cbom_and_cache(monkeypatch, tmp_path):
+    spdx = b'{"packages": []}'
+    cdx = (
+        b'{"components": [{"version": "UNKNOWN", '
+        b'"purl": "pkg:golang/example.com/module"}]}'
+    )
+    enriched_spdx = b'{"packages": [{"versionInfo": "v1.2.3"}]}'
+    enriched_cdx = b'{"components": [{"version": "v1.2.3"}]}'
+    info = spdx_external._ImageInfo(
+        resource=_external_oci(),
+        digest_ref='registry.example.com/img@sha256:abc123',
+        source_digest='sha256:abc123',
+        compressed_layer_bytes=1024,
+    )
+    go_scan = unittest.mock.Mock(return_value=([], []))
+    enrich = unittest.mock.Mock(
+        return_value=(enriched_spdx, enriched_cdx, [{'version': 'v1.2.3'}]),
+    )
+    pushes = []
+
+    def run_syft(*args):
+        with open(args[1], 'wb') as f:
+            f.write(spdx)
+        with open(args[2], 'wb') as f:
+            f.write(cdx)
+
+    def run_cbomkit(image_ref, cdx_path, cbom_path, tmpdir):
+        with open(cdx_path, 'rb') as f:
+            assert f.read() == enriched_cdx
+        with open(cbom_path, 'wb') as f:
+            f.write(b'{}')
+
+    def push_sboms(**kwargs):
+        with open(kwargs['spdx_path'], 'rb') as f:
+            pushes.append(f.read())
+        with open(kwargs['cdx_path'], 'rb') as f:
+            pushes.append(f.read())
+
+    monkeypatch.setattr(spdx_external, '_run_syft', run_syft)
+    monkeypatch.setattr(spdx_external, '_run_cbomkit_theia', run_cbomkit)
+    monkeypatch.setattr(spdx_external, '_push_sboms_to_cache', push_sboms)
+    monkeypatch.setattr(spdx_external.sinj, 'scan_go_settings', go_scan)
+    monkeypatch.setattr(spdx_external.sgmv, 'enrich_sboms', enrich)
+
+    result = spdx_external._scan_image(
+        miss=spdx_external._CacheResult(info=info),
+        oci_client=unittest.mock.Mock(),
+        cache_registry='registry.example.com',
+        cache_prefix='sbom-cache',
+        syft_ver='test',
+        tmpdir=os.fspath(tmp_path),
+    )
+
+    assert result.cached['spdx-2.3'] == enriched_spdx
+    assert result.cached['cyclonedx-1.6'] == enriched_cdx
+    assert pushes == [enriched_spdx, enriched_cdx]
+    go_scan.assert_called_once()
+    enrich.assert_called_once()
+
+
+def test_syft_recovers_main_module_version_from_contents(monkeypatch):
+    monkeypatch.delenv('SYFT_GOLANG_MAIN_MODULE_VERSION_FROM_CONTENTS', raising=False)
+    run = unittest.mock.Mock()
+    monkeypatch.setattr(spdx_external.subprocess, 'run', run)
+
+    spdx_external._run_syft('registry.example.com/img:v1', 'sbom.spdx', 'sbom.cdx', '/tmp')
+
+    assert run.call_args.kwargs['env']['SYFT_GOLANG_MAIN_MODULE_VERSION_FROM_CONTENTS'] == 'true'
+
+
 def test_stale_sboms_replaced_on_rerun():
     '''Stale SBOM/CBOM entries are stripped before injecting fresh ones.'''
     initial = [

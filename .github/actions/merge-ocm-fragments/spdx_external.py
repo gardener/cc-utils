@@ -62,6 +62,8 @@ import oci.client as oc
 import oci.model as om
 import sbom.cbom as scbom
 import sbom.cbomenrich as scbe
+import sbom.gomodversions as sgmv
+import sbom.inject as sinj
 import sbom.oci as osbom
 import ocm
 
@@ -285,6 +287,7 @@ def _check_cache(
 def _run_syft(image_reference: str, spdx_out_path: str, cdx_out_path: str, tmpdir: str):
     env = os.environ.copy()
     env['TMPDIR'] = tmpdir
+    env.setdefault('SYFT_GOLANG_MAIN_MODULE_VERSION_FROM_CONTENTS', 'true')
     subprocess.run(  # nosec B607
         [
             'syft', 'scan', image_reference,
@@ -459,6 +462,24 @@ def _scan_image(
                     cached['spdx-2.3'] = f.read()
                 with open(cdx_path, 'rb') as f:
                     cached['cyclonedx-1.6'] = scbe.add_go_module_hashes(f.read())
+                if sgmv.has_unknown_go_versions(cached['cyclonedx-1.6']):
+                    binaries = sinj.scan_go_settings(info.digest_ref, oci_client)[0]
+                    spdx_bytes, cdx_bytes, recoveries = sgmv.enrich_sboms(
+                        spdx_bytes=cached['spdx-2.3'],
+                        cdx_bytes=cached['cyclonedx-1.6'],
+                        binaries=binaries,
+                    )
+                    cached['spdx-2.3'] = spdx_bytes
+                    cached['cyclonedx-1.6'] = cdx_bytes
+                    with open(spdx_path, 'wb') as f:
+                        f.write(spdx_bytes)
+                    with open(cdx_path, 'wb') as f:
+                        f.write(cdx_bytes)
+                    logger.info(
+                        '%r: recovered exact versions for %d locally replaced Go modules',
+                        resource_name,
+                        len(recoveries),
+                    )
             except Exception as e:
                 logger.warning(f'{resource_name!r}: syft failed: {e}')
                 return None

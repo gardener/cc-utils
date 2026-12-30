@@ -38,6 +38,7 @@ import sbom.cbomenrich as scbe
 import sbom.elfcrypto as selfc
 import sbom.gobinary as sgob
 import sbom.gobuildinfo as sgbi
+import sbom.gomodversions as sgmv
 import sbom.nodecrypto as snodec
 import sbom.oci as soci
 import sbom.s3 as ss3
@@ -540,13 +541,15 @@ def scan_go_settings(image_ref, oci_client) -> tuple[list[dict], list[dict]]:
     return sorted(binaries, key=lambda b: b['binary']), assignments
 
 
-def scan_go_buildinfo(image_ref, oci_client) -> str | None:
+def scan_go_buildinfo(image_ref, oci_client, scan_result=None) -> str | None:
     '''
     Extract Go build info from all executables of a single-platform image (plus GODEBUG
     assignments in text files) and push it as go-buildinfo referrer. Returns the referrer
     digest, or None if no Go binary was found.
     '''
-    binaries, assignments = scan_go_settings(image_ref, oci_client)
+    if scan_result is None:
+        scan_result = scan_go_settings(image_ref, oci_client)
+    binaries, assignments = scan_result
     if not binaries:
         return None
     digest = sgbi.push_referrer(
@@ -578,9 +581,25 @@ def scan_image(
     `image_ref` should be digest-addressed.
     '''
     image_ref = om.OciImageReference.to_image_ref(image_ref)
+    go_scan_result = None
+
+    def go_settings():
+        nonlocal go_scan_result
+        if go_scan_result is None:
+            document = sgbi.lookup_referrer(image_ref, oci_client)
+            if document is None:
+                go_scan_result = scan_go_settings(image_ref, oci_client)
+            else:
+                go_scan_result = (
+                    document['binaries'],
+                    document.get('godebug_assignments', ()),
+                )
+        return go_scan_result
+
     env = os.environ.copy()
     env['TMPDIR'] = tmpdir
     env['DOCKER_CONFIG'] = _syft_docker_config_dir(tmpdir)
+    env.setdefault('SYFT_GOLANG_MAIN_MODULE_VERSION_FROM_CONTENTS', 'true')
 
     with tempfile.TemporaryDirectory(dir=tmpdir) as tmp:
         spdx_path = os.path.join(tmp, 'sbom.spdx.json')
@@ -606,6 +625,24 @@ def scan_image(
         if _fr is not None:
             cdx_bytes = scbe.enrich_sbom(cdx_bytes, _fr)
         cdx_bytes = scbe.add_go_module_hashes(cdx_bytes)
+
+        if sgmv.has_unknown_go_versions(cdx_bytes):
+            binaries = go_settings()[0]
+            spdx_bytes, cdx_bytes, recoveries = sgmv.enrich_sboms(
+                spdx_bytes=spdx_bytes,
+                cdx_bytes=cdx_bytes,
+                binaries=binaries,
+            )
+            if recoveries:
+                with open(spdx_path, 'wb') as f:
+                    f.write(spdx_bytes)
+                with open(cdx_path, 'wb') as f:
+                    f.write(cdx_bytes)
+                logger.info(
+                    '%s: recovered exact versions for %d locally replaced Go modules',
+                    image_ref,
+                    len(recoveries),
+                )
 
         _run_cbomkit_theia(
             image_ref=str(image_ref),
@@ -744,7 +781,7 @@ def scan_image(
         )
 
     if inference:
-        scan_go_buildinfo(image_ref, oci_client)
+        scan_go_buildinfo(image_ref, oci_client, scan_result=go_settings())
 
     return (
         spdx_bytes, cdx_bytes, cbom_bytes,
