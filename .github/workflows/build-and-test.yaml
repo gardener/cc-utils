@@ -3,6 +3,10 @@ run-name: Building and testing
 on:
   workflow_call:
     inputs:
+      github-environment:
+        type: string
+        default: ''
+        description: Environment for release preparation and packaging; empty preserves snapshot defaults.
       mode:
         required: true
         type: string
@@ -31,6 +35,7 @@ jobs:
       id-token: write
     with:
       mode: ${{ inputs.mode }}
+      github-environment: ${{ inputs.github-environment }}
 
   build-bundle:
     strategy:
@@ -131,7 +136,7 @@ jobs:
 
   package:
     runs-on: ubuntu-latest
-    environment: build
+    environment: ${{ inputs.github-environment || 'build' }}
     needs:
       - prepare
     permissions:

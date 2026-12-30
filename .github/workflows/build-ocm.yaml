@@ -3,6 +3,10 @@ on:
   push:
   workflow_call:
     inputs:
+      github-environment:
+        type: string
+        default: ''
+        description: Environment for preparation and image publishing.
       mode:
         required: true
         type: string
@@ -17,6 +21,7 @@ jobs:
       id-token: write
     with:
       mode: ${{ inputs.mode || 'snapshot' }}
+      github-environment: ${{ inputs.github-environment }}
       versionfile: ocm/image-version
       version-prerelease: ${{ (inputs.mode == 'snapshot' || inputs.mode == '') && 'dev0' || '' }}
       base-component-file: .ocm/ocm-component.yaml
@@ -81,6 +86,7 @@ jobs:
     uses: ./.github/workflows/oci-ocm.yaml
     with:
       name: ocm-image
+      github-environment: ${{ inputs.github-environment }}
       dockerfile: Dockerfile.ocm
       oci-registry: ${{ needs.prepare.outputs.oci-registry }}
       oci-repository: cicd/ocm

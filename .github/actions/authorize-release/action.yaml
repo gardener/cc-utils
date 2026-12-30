@@ -1,0 +1,21 @@
+name: Authorize release
+description: |
+  Fail closed unless the run is a manual dispatch on the default branch and the release
+  environment requires independent review and permits only that branch.
+inputs:
+  token:
+    required: true
+    description: GitHub token with actions and contents read permissions.
+runs:
+  using: composite
+  steps:
+    - name: install-requests
+      shell: bash
+      run: python3 -m pip install --break-system-packages requests
+    - name: check-release-policy
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+        python3 "${GITHUB_ACTION_PATH}/policy.py"

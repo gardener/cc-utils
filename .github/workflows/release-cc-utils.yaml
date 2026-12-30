@@ -20,8 +20,21 @@ defaults:
   run:
     shell: bash
 
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
+  authorize:
+    uses: ./.github/workflows/authorize-release.yaml
+    permissions:
+      actions: read
+      contents: read
+
   build:
+    needs: authorize
     uses: ./.github/workflows/build-and-test.yaml
     secrets: inherit
     permissions:
@@ -30,10 +43,12 @@ jobs:
       id-token: write
     with:
       mode: release
+      github-environment: release
 
   # Sign the release-commit once so pin and release share ONE signed commit. Otherwise each signs
   # independently, yielding two sibling release-commits (the pin chain rooted on the unsigned one).
   sign-release-commit:
+    environment: release
     needs:
       - build
     runs-on: ${{ vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
@@ -114,6 +129,7 @@ jobs:
       id-token: write
     with:
       own-ref: refs/capture-commit
+      github-environment: release
       # root the pin chain on the SIGNED release-commit, not the unsigned one from prepare
       release-commit-objects-artefact: signed-release-commit-objects
 
@@ -130,6 +146,7 @@ jobs:
       id-token: write
     with:
       release-commit-target: branch
+      github-environment: release
       next-version: bump-minor
       slack-channel-id: ${{ inputs.post-to-slack && 'C0170EXLULE' || '' }}
       # tag the transitively-frozen pin tip (not the release-commit) so the immutable release tag is
@@ -141,6 +158,7 @@ jobs:
       pre-signed-release-commit-digest: ${{ needs.sign-release-commit.outputs.signed-digest }}
 
   pypi:
+    environment: release
     if: ${{ inputs.release-to-pypi }}
     runs-on: ubuntu-latest
     name: Publish to PYPI
