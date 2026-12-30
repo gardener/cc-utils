@@ -201,6 +201,17 @@ def test_action_reuses_descriptor_only_on_retries():
     )
 
 
+def test_github_release_step_survives_retries():
+    steps = yaml.safe_load((ACTION_PATH / 'action.yaml').read_text())['runs']['steps']
+    script = next(step for step in steps if step.get('name') == 'create github-release')['run']
+    # an already published (sealed) release is left alone
+    assert 'repository.release_from_tag(release_tag_name)' in script
+    # the draft keeps its draft-name until it is published, so further retries find it
+    edits = script.split('gh_release.edit(')[1:]
+    assert 'name=draft_tag_name' in edits[0]
+    assert 'draft=False' in edits[-1] and 'name=release_tag_name' in edits[-1]
+
+
 def test_release_descriptor_script_runs_standalone(tmp_path):
     # the action calls the script directly, so its imports must resolve with cc-utils installed
     result = subprocess.run(

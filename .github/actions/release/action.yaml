@@ -763,6 +763,7 @@ runs:
         sys.path.insert(1, os.environ['GITHUB_ACTION_PATH'])
 
         import github3
+        import github3.exceptions
         import yaml
 
         import github.release
@@ -798,13 +799,26 @@ runs:
         tag_commitish = '${{ inputs.release-tag-commitish }}'
         create_kwargs = {'target_commitish': tag_commitish} if tag_commitish else {}
 
+        # an earlier attempt of this release may already have published (and thereby sealed) it
+        try:
+          published_release = repository.release_from_tag(release_tag_name)
+        except github3.exceptions.NotFoundError:
+          published_release = None
+        if published_release and not published_release.draft:
+          print(f'github-release {release_tag_name} was already published - skipping')
+          sys.exit(0)
+
         # Keep the release as a draft until all assets are uploaded. GitHub
         # immutable-releases seal a release at publish-time, after which no
         # further assets may be uploaded (422 "Cannot upload assets to an
         # immutable release"). So we assemble as draft, then publish last.
+        # Drafts named after the release tag stem from earlier versions of this step.
         if not (gh_release := github.release.find_draft_release(
           repository=repository,
           name=draft_tag_name,
+        ) or github.release.find_draft_release(
+          repository=repository,
+          name=release_tag_name,
         )):
           gh_release = repository.create_release(
             tag_name=release_tag_name,
@@ -815,9 +829,10 @@ runs:
             **create_kwargs,
           )
         else:
+          # keep the draft name, so a further retry still finds this draft
           gh_release.edit(
             tag_name=release_tag_name,
-            name=release_tag_name,
+            name=draft_tag_name,
             body=release_notes_markdown or 'no release-notes available',
             draft=True,
             prerelease=prerelease,
