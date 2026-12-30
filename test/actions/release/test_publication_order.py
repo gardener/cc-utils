@@ -189,7 +189,10 @@ def test_release_concurrency_groups_do_not_conflict() -> None:
 
     publication = workflow('release.yaml')['jobs']['release-and-bump']['concurrency']
     assert publication['cancel-in-progress'] is False
-    assert publication['group'] == 'publish-release-${{ github.repository }}'
+    assert publication['group'] == (
+        'publish-release-${{ github.repository }}-${{ github.ref }}-'
+        '${{ inputs.github-tag-template }}'
+    )
     for name in ('release-cc-utils.yaml', 'release-ocm.yaml'):
         outer = workflow(name)['concurrency']
         assert outer['cancel-in-progress'] is False
