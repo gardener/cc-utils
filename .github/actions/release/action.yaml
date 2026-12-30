@@ -621,7 +621,26 @@ runs:
           --tag-ref "${TAG_REF}" \
           --commit "${src}"
 
+    - name: reuse-published-component-descriptor
+      id: published-descriptor
+      # A retry may follow an attempt that published the descriptor but failed later on.
+      # Only for the default `fail`, as `skip` and `overwrite` already define what happens.
+      if: >-
+        ${{ steps.existing-release-commit.outputs.digest != ''
+        && inputs.on-existing-component-descriptor == 'fail' }}
+      shell: bash
+      env:
+        RELEASE_COMMIT: ${{ steps.save-release-commit-digest.outputs.digest }}
+        BLOBS_DIR: ${{ inputs.component-descriptor-blobs-dir }}
+      run: |
+        set -euo pipefail
+        python "${GITHUB_ACTION_PATH}/release_descriptor.py" \
+          --component-descriptor /tmp/component-descriptor.yaml \
+          --blobs-dir "${BLOBS_DIR}" \
+          --release-commit "${RELEASE_COMMIT}"
+
     - name: publish OCM Component-Descriptor
+      if: ${{ steps.published-descriptor.outputs.reused != 'true' }}
       shell: bash
       id: publish-component-descriptor
       run: |
@@ -630,6 +649,10 @@ runs:
           --blobs-dir '${{ inputs.component-descriptor-blobs-dir }}' \
           --on-exist ${{ inputs.on-existing-component-descriptor }}
 
+    - name: archive OCM Component-Descriptor
+      shell: bash
+      run: |
+        set -euo pipefail
         tar czf /tmp/component-descriptor.tar.gz -C/tmp component-descriptor.yaml
 
     - name: upload OCM Component-Descriptor as artifact
