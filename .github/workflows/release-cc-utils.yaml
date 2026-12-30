@@ -20,6 +20,10 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   build:
     uses: ./.github/workflows/build-and-test.yaml

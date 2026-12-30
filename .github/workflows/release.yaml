@@ -329,6 +329,11 @@ on:
         value: ${{ jobs.release-and-bump.outputs.version }}
 jobs:
   release-and-bump:
+    concurrency:
+      # per tag-template: components released from one repository must not share a group, as
+      # GitHub keeps only one pending job per group and cancels any further one
+      group: publish-release-${{ github.repository }}-${{ github.ref }}-${{ inputs.github-tag-template }}
+      cancel-in-progress: false
     environment: ${{ inputs.github-environment }}
     runs-on: ${{ inputs.github-runs-on || vars.DEFAULT_RUNNER || 'ubuntu-latest' }}
     permissions:
