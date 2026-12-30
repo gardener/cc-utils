@@ -1,9 +1,17 @@
 import argparse
 import os
+import subprocess
 
 import requests
 
-from release_retry import git
+
+def git(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ('git', '--no-replace-objects', *args),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def create_release_tag(
